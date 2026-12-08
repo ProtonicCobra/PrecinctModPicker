@@ -1,0 +1,10 @@
+# build output - publish the exe as a GitHub Release asset instead of committing it
+dist/
+*.exe
+*.pdb
+
+# editor / OS clutter
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini
