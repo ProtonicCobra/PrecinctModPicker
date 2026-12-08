@@ -18,6 +18,15 @@ Check "v2 mod list ($($r.Mods.Count) mods via $($r.Source))" ($r.Mods.Count -gt 
 $m = $r.Mods | Where-Object ModId -eq 12
 Check "mod 12 has name/thumb" ($m.Name -and $m.Thumbnail)
 "   adult mods: $(@($r.Mods | Where-Object Adult).Count)"
+$lc = $r.Mods | Group-Object Loaders | ForEach-Object { "$(if ($_.Name) { $_.Name } else { 'none' })=$($_.Count)" }
+"   loaders: $($lc -join ', ')"
+Check "loader detection from requirements (103 both, 100 BepInEx)" ((($r.Mods | Where-Object ModId -eq 103).Loaders -eq 'Both') -and (($r.Mods | Where-Object ModId -eq 100).Loaders -eq 'BepInEx'))
+Check "loader rules" ((Get-PmpModLoaders 'BepInEx 6 https://builds.bepinex.dev' 'works with melonloader too') -eq 'BepInEx' -and (Get-PmpModLoaders '' 'Needs MelonLoader 0.7') -eq 'MelonLoader' -and (Get-PmpModLoaders 'Free Roam' 'a texture pack') -eq '')
+Check "loader filter" ((Test-PmpLoaderFilter 'Both' 'MelonLoader') -and (Test-PmpLoaderFilter 'Both' 'BepInEx') -and -not (Test-PmpLoaderFilter 'BepInEx' 'MelonLoader') -and (Test-PmpLoaderFilter '' 'None') -and -not (Test-PmpLoaderFilter 'Both' 'None') -and (Test-PmpLoaderFilter '' 'All'))
+Check "installed mod loader" ((Get-PmpEntryLoader ([pscustomobject]@{ Files = @('Mods\a.dll', 'BepInEx\plugins\b.dll') })) -eq 'Both' -and (Get-PmpEntryLoader ([pscustomobject]@{ Files = @('BepInEx\plugins\b.dll') })) -eq 'BepInEx' -and (Get-PmpEntryLoader ([pscustomobject]@{ Files = @('Precinct_Data\x.bundle') })) -eq '')
+$bb = ConvertFrom-PmpBBCode "[size=5][b]Title[/b][/size]`n<br />Intro`n<br />[list]`n<br />[*]One[/*]`n<br />[*]Two [url=https://x.y]guide[/url][/*]`n<br />[/list]After"
+Check "BBCode to text" ($bb -eq "Title`nIntro`n  - One`n  - Two guide (https://x.y)`n`nAfter")
+Check "mods carry full descriptions" ((($r.Mods | Where-Object ModId -eq 103).Description.Length -gt 2000) -and -not (($r.Mods | Where-Object ModId -eq 103).Description -match '\[/?(b|list|size)\]|<br'))
 $files = Get-NexusModFiles 12 $null
 Check "files for mod 12 ($($files.Count)), first is Main" ($files[0].Category -eq 'MAIN')
 "   first file: $($files[0].Name) v$($files[0].Version) $(Format-PmpSize $files[0].Size) $($files[0].Date)"
@@ -179,6 +188,12 @@ Set-Content "$($script:PmpPortableDir)\config.json" '{"Theme":"Light"}'
 $pd = Disable-PmpPortableMode
 Check "portable off: data copied back, folder renamed" (((Get-Content "$($script:PmpRoamingDir)\config.json") -like '*Light*') -and -not (Test-Path $script:PmpPortableDir) -and (Test-Path $pd.OldFolder))
 $script:PmpAppDir, $script:PmpPortableDir, $script:PmpRoamingDir, $script:PmpDataOverride = $saved
+
+# --- Play button: Steam app id from the library manifest (the game is not started here)
+$lib = Join-Path $root 'SteamLib\steamapps'; New-Item -ItemType Directory -Force "$lib\common\The Precinct" | Out-Null
+Set-Content "$lib\appmanifest_490110.acf" "`"AppState`"`n{`n`t`"appid`"`t`t`"490110`"`n`t`"name`"`t`t`"The Precinct`"`n`t`"installdir`"`t`t`"The Precinct`"`n}"
+Check "steam app id from manifest" ((Get-PmpSteamAppId "$lib\common\The Precinct") -eq '490110')
+Check "no app id outside a Steam library" (-not (Get-PmpSteamAppId $game))
 
 # --- 7z via 7-Zip
 $sz = Find-Pmp7Zip

@@ -10,6 +10,23 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 
 ## What's new
 
+### 1.1.1 (2026-12-08)
+
+- **Play The Precinct** button (top right). It starts the game through Steam for Steam installs, or runs
+  `Precinct.exe` directly otherwise. If mods can't load (missing or doubled loader, duplicate DLLs), it
+  warns you first and offers the conflict resolver.
+
+- **Loader filter** on the Browse tab: show only **MelonLoader** mods, **BepInEx** mods, mods that offer
+  **both**, or mods that list **no loader** (mostly texture and livery packs). A mod with both builds also
+  shows under MelonLoader and BepInEx. The loader comes from the mod page's requirements, or from its
+  description when no loader is listed. A *Loader* column was added to the Browse and Installed lists.
+- **Full mod descriptions**: the Browse tab shows the whole description from the mod page (formatting
+  cleaned up, list items and links kept) under the summary, instead of a short box that cut long text off.
+  Drag the bar between the description and the file list to give either more room. Line breaks in file
+  descriptions and requirement notes now show properly.
+- **Text wrapping**: help text in the dialogs now rewraps when a window is resized instead of being cut off,
+  and conflict details wrap instead of scrolling sideways.
+
 ### 1.1.0 (2026-12-08)
 
 - **Conflict checker and resolver** (*Installed > Check conflicts*). It finds:
@@ -46,7 +63,8 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 ## Features
 
 - **Browse** every The Precinct mod on Nexus (GraphQL API v2, with a REST v1 fallback): search,
-  thumbnails, summaries, and each mod's files with Main/Optional first. Adult content is hidden by default.
+  a MelonLoader / BepInEx / both filter, thumbnails, summaries, and each mod's files with Main/Optional
+  first. Adult content is hidden by default.
 - **Download with a free account**: *Install* opens the file's Nexus page, you click *Slow download*
   (Mod Manager Download), and the `nxm://` link comes back to the app. Premium accounts download directly.
 - **Install preview**: archives are extracted (zip built in; 7z/rar through 7-Zip if installed) and each

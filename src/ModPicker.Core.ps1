@@ -60,6 +60,7 @@ function Get-PmpConfig {
         UserName           = $null
         IsPremium          = $false
         ShowAdult          = $false
+        LoaderFilter       = 'All'
     }
     $p = Join-Path $script:PmpDataDir 'config.json'
     if (Test-Path -LiteralPath $p) {
@@ -184,6 +185,34 @@ function Find-PmpGameFolder {
     return $null
 }
 
+# Steam app id of the install, from the appmanifest_<id>.acf next to steamapps\common\<installdir>.
+function Get-PmpSteamAppId([string]$GamePath) {
+    if (-not $GamePath) { return $null }
+    $full = [IO.Path]::GetFullPath($GamePath).TrimEnd('\')
+    $common = Split-Path -Parent $full
+    if ((Split-Path -Leaf $common) -ne 'common') { return $null }
+    $apps = Split-Path -Parent $common
+    $dir = Split-Path -Leaf $full
+    foreach ($f in (Get-ChildItem -LiteralPath $apps -Filter 'appmanifest_*.acf' -ErrorAction SilentlyContinue)) {
+        $c = [IO.File]::ReadAllText($f.FullName)
+        $m = [regex]::Match($c, '"installdir"\s+"([^"]+)"')
+        if ($m.Success -and $m.Groups[1].Value -ieq $dir) {
+            $id = [regex]::Match($c, '"appid"\s+"(\d+)"')
+            if ($id.Success) { return $id.Groups[1].Value }
+            return ([regex]::Match($f.Name, '\d+')).Value
+        }
+    }
+    return $null
+}
+
+# Starts the game: through Steam when it is a Steam install (keeps Steam, the overlay and the loaders happy), else Precinct.exe.
+function Start-PmpGame([string]$GamePath) {
+    if (-not (Test-PmpGameFolder $GamePath)) { throw "Precinct.exe was not found in the game folder: $GamePath" }
+    $id = Get-PmpSteamAppId $GamePath
+    if ($id) { Start-Process "steam://rungameid/$id"; return "Starting The Precinct through Steam (app $id)..." }
+    Start-Process -FilePath (Join-Path $GamePath $script:PmpGameExe) -WorkingDirectory $GamePath
+    return 'Starting The Precinct...'
+}
 # ---------------------------------------------------------------- HTTP
 
 function Invoke-PmpHttp {
@@ -250,6 +279,27 @@ function ConvertTo-PmpPlainText([string]$Html) {
     return $t.Trim()
 }
 
+# Nexus mod descriptions are BBCode mixed with HTML line breaks. Turns them into readable plain text:
+# list items become "- item", links keep their address, images and formatting tags are dropped.
+function ConvertFrom-PmpBBCode([string]$Text) {
+    if (-not $Text) { return '' }
+    # Nexus stores each line break twice (a newline and a <br />): keep one of them
+    $t = if ($Text -match '(?i)<br') { ($Text -replace '\r?\n', '') -replace '(?i)<br\s*/?>', "`n" } else { $Text -replace '\r', '' }
+    $t = $t -replace '(?is)\[img[^\]]*\].*?\[/img\]', '' -replace '(?is)\[youtube\].*?\[/youtube\]', ''
+    # [url=X]text[/url] -> "text (X)", or just X when the text is empty or the address itself
+    $t = [regex]::Replace($t, '(?is)\[url=([^\]]+)\](.*?)\[/url\]', {
+        param($m)
+        $u = $m.Groups[1].Value.Trim('"', "'", ' '); $x = ($m.Groups[2].Value -replace '\[[^\]]*\]', '').Trim()
+        if (-not $x -or $x -eq $u) { return $u }
+        return "$x ($u)"
+    })
+    $t = $t -replace '(?is)\[url\](.*?)\[/url\]', '$1'
+    $t = $t -replace '(?i)\[/\*\]', '' -replace '(?i)\n?[ \t]*\[\*\]', "`n  - " -replace '(?i)\n?\[list(=[^\]]*)?\]', '' -replace '(?i)\[/list\]', "`n`n"
+    $t = $t -replace '(?i)\[/?(spoiler|quote|code)(=[^\]]*)?\]', "`n"
+    $t = $t -replace '(?i)\[/?(b|i|u|s|size|color|font|center|left|right|heading|line|hr|sup|sub|style)(=[^\]]*)?\]', ''
+    return (ConvertTo-PmpPlainText $t)
+}
+
 function ConvertFrom-PmpUnixTime($Seconds) {
     if (-not $Seconds) { return $null }
     return ([DateTimeOffset]::FromUnixTimeSeconds([int64]$Seconds)).LocalDateTime
@@ -272,8 +322,31 @@ function Get-PmpSafeFileName([string]$Name) {
 
 # ---------------------------------------------------------------- Nexus: mods
 
-function New-PmpMod($ModId, $Name, $Summary, $Author, $Version, $Adult, $Thumb, $Picture, $Endorse, $Downloads, $Updated, $Source) {
+# Which loader a mod is for: 'MelonLoader', 'BepInEx', 'Both' or '' (none listed, e.g. texture packs).
+# The mod page's requirements are the best signal; without loader requirements, the description is used.
+function Get-PmpModLoaders([string]$RequirementText, [string]$Text) {
+    $src = if ($RequirementText -match '(?i)melon|bepinex') { $RequirementText } else { $Text }
+    $m = $src -match '(?i)melon'; $b = $src -match '(?i)bepinex'
+    if ($m -and $b) { return 'Both' }
+    if ($m) { return 'MelonLoader' }
+    if ($b) { return 'BepInEx' }
+    return ''
+}
+
+# Filter: All / MelonLoader / BepInEx / Both / None.  A mod for both loaders shows under MelonLoader and BepInEx too.
+function Test-PmpLoaderFilter([string]$Loaders, [string]$Filter) {
+    switch ($Filter) {
+        'MelonLoader' { return ($Loaders -eq 'MelonLoader' -or $Loaders -eq 'Both') }
+        'BepInEx'     { return ($Loaders -eq 'BepInEx' -or $Loaders -eq 'Both') }
+        'Both'        { return ($Loaders -eq 'Both') }
+        'None'        { return (-not $Loaders) }
+        default       { return $true }
+    }
+}
+
+function New-PmpMod($ModId, $Name, $Summary, $Author, $Version, $Adult, $Thumb, $Picture, $Endorse, $Downloads, $Updated, $Source, [string]$Loaders = '', [string]$Description = '') {
     [pscustomobject]@{
+        Loaders = $Loaders; Description = $Description
         ModId = [int]$ModId; Name = [string]$Name; Summary = (ConvertTo-PmpPlainText $Summary); Author = [string]$Author
         Version = [string]$Version; Adult = [bool]$Adult; Thumbnail = $Thumb; Picture = $Picture
         Endorsements = [int]$Endorse; Downloads = [int]$Downloads; Updated = $Updated; Source = $Source
@@ -286,7 +359,7 @@ query ($offset: Int, $count: Int) {
   mods(filter: { gameDomainName: [{ value: "theprecinct", op: EQUALS }] }, offset: $offset, count: $count,
        sort: [{ endorsements: { direction: DESC } }]) {
     totalCount
-    nodes { modId name summary author version adultContent thumbnailUrl pictureUrl endorsements downloads updatedAt status }
+    nodes { modId name summary description author version adultContent thumbnailUrl pictureUrl endorsements downloads updatedAt status modRequirements { nexusRequirements { nodes { modName url } } } }
   }
 }
 '@
@@ -301,7 +374,9 @@ query ($offset: Int, $count: Int) {
             if ($n.status -and $n.status -ne 'published') { continue }
             $upd = $null; if ($n.updatedAt) { $upd = ([DateTime]$n.updatedAt).ToLocalTime() }
             $thumb = if ($n.thumbnailUrl) { $n.thumbnailUrl } else { $n.pictureUrl }
-            [void]$list.Add((New-PmpMod $n.modId $n.name $n.summary $n.author $n.version $n.adultContent $thumb $n.pictureUrl $n.endorsements $n.downloads $upd 'v2'))
+            $reqText = (@($n.modRequirements.nexusRequirements.nodes) | ForEach-Object { "$($_.modName) $($_.url)" }) -join ' '
+            $loaders = Get-PmpModLoaders $reqText "$($n.name) $($n.summary) $($n.description)"
+            [void]$list.Add((New-PmpMod $n.modId $n.name $n.summary $n.author $n.version $n.adultContent $thumb $n.pictureUrl $n.endorsements $n.downloads $upd 'v2' $loaders (ConvertFrom-PmpBBCode $n.description)))
         }
         $offset += $nodes.Count
     }
@@ -342,7 +417,7 @@ function Get-NexusModsV1([string]$ApiKey) {
     foreach ($k in $cache.Keys) {
         $m = $cache[$k].mod
         if (-not $m -or $m.status -ne 'published' -or $m.available -eq $false) { continue }
-        [void]$list.Add((New-PmpMod $m.mod_id $m.name $m.summary $m.author $m.version $m.contains_adult_content $m.picture_url $m.picture_url $m.endorsement_count $m.mod_downloads (ConvertFrom-PmpUnixTime $m.updated_timestamp) 'v1'))
+        [void]$list.Add((New-PmpMod $m.mod_id $m.name $m.summary $m.author $m.version $m.contains_adult_content $m.picture_url $m.picture_url $m.endorsement_count $m.mod_downloads (ConvertFrom-PmpUnixTime $m.updated_timestamp) 'v1' (Get-PmpModLoaders '' "$($m.name) $($m.summary) $($m.description)") (ConvertFrom-PmpBBCode $m.description)))
     }
     $sorted = New-Object System.Collections.ArrayList
     foreach ($m in ($list | Sort-Object Endorsements -Descending)) { [void]$sorted.Add($m) }
@@ -1035,6 +1110,17 @@ function Set-PmpModEnabled([string]$GamePath, [string]$Id, [bool]$Enabled) {
     $e.Enabled = $Enabled
     Save-PmpManifest $man
     return $count
+}
+
+# Loader an installed mod is for, from where its files went: Mods/Plugins/UserLibs = MelonLoader, BepInEx\ = BepInEx.
+function Get-PmpEntryLoader($Entry) {
+    $files = @($Entry.Files | Where-Object { $_ })
+    $m = [bool]($files | Where-Object { $_ -match '^(Mods|Plugins|UserLibs|MelonLoader)\\' })
+    $b = [bool]($files | Where-Object { $_ -match '^BepInEx\\' })
+    if ($m -and $b) { return 'Both' }
+    if ($m) { return 'MelonLoader' }
+    if ($b) { return 'BepInEx' }
+    return ''
 }
 
 function Get-PmpDllCount($Entry) {

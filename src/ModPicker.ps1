@@ -74,6 +74,9 @@ function New-Button([string]$Text, [int]$Width = 0) {
     return $b
 }
 
+# WinForms TextBoxes only break lines on CRLF.
+function ConvertTo-CrLf([string]$Text) { return ($Text -replace '\r?\n', "`r`n") }
+
 function New-Label([string]$Text) { New-Ctl Label @{ Text = $Text; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(2, 8, 4, 2)) } }
 
 # Wrapping labels (AutoSize + a MaximumSize width) only wrap at that fixed width. Keep it equal to the space
@@ -415,7 +418,9 @@ function Update-TabStrip {
 $script:AllMods = New-Object System.Collections.ArrayList
 $script:FilesCache = @{}
 $script:SortCol = 'Endorsements'; $script:SortDesc = $true
-$script:ModColumns = @('Name', 'Author', 'Version', 'Endorsements', 'Downloads', 'Updated')
+$script:ModColumns = @('Name', 'Author', 'Version', 'Endorsements', 'Downloads', 'Updated', 'Loaders')
+# Loader filter: combo text -> Test-PmpLoaderFilter key
+$script:LoaderFilters = [ordered]@{ 'All mods' = 'All'; 'MelonLoader' = 'MelonLoader'; 'BepInEx' = 'BepInEx'; 'Both loaders' = 'Both'; 'No loader listed' = 'None' }
 
 function Import-ModList {
     Invoke-Busy 'Loading The Precinct mods from Nexus...' {
@@ -432,8 +437,9 @@ function Import-ModList {
 function Update-ModList {
     $term = $script:SearchBox.Text.Trim()
     $adult = $script:AdultCheck.Checked
+    $lf = $script:LoaderFilters[[string]$script:LoaderCombo.SelectedItem]
     $mods = @($script:AllMods | Where-Object {
-        ($adult -or -not $_.Adult) -and
+        ($adult -or -not $_.Adult) -and (Test-PmpLoaderFilter $_.Loaders $lf) -and
         (-not $term -or $_.Name -like "*$term*" -or $_.Author -like "*$term*" -or $_.Summary -like "*$term*")
     })
     $mods = @($mods | Sort-Object -Property $script:SortCol -Descending:$script:SortDesc)
@@ -448,6 +454,7 @@ function Update-ModList {
         [void]$it.SubItems.Add([string]$m.Endorsements)
         [void]$it.SubItems.Add('{0:N0}' -f $m.Downloads)
         [void]$it.SubItems.Add($(if ($m.Updated) { $m.Updated.ToString('yyyy-MM-dd') } else { '' }))
+        [void]$it.SubItems.Add($(if ($m.Loaders) { $m.Loaders } else { '-' }))
         if ($m.Adult) { $it.ForeColor = $script:Pal.Adult }
         $it.Tag = $m
         [void]$lv.Items.Add($it)
@@ -468,7 +475,11 @@ function Show-ModDetails {
     if (-not $m) { return }
     $script:CurrentMod = $m   # the details panel (and Install) follow this, even if a search hides the row
     $script:ModTitle.Text = "$($m.Name)   v$($m.Version)   by $($m.Author)"
-    $script:ModSummary.Text = $m.Summary
+    # summary, then the full description from the mod page (TextBox needs CRLF for line breaks)
+    $text = $m.Summary
+    if ($m.Description) { $text += "`n`n" + ('-' * 40) + "`n`n" + $m.Description }
+    $script:ModSummary.Text = ConvertTo-CrLf $text
+    $script:ModSummary.SelectionStart = 0; $script:ModSummary.ScrollToCaret()
     $script:ModLink.Text = 'Open mod page on Nexus'
     $script:ModLink.Tag = (Get-NexusModPageUrl $m.ModId)
     $script:Picture.Image = $null
@@ -709,6 +720,8 @@ function Update-InstalledList {
         $dlls = Get-PmpDllCount $e
         $status = if ($dlls -eq 0) { 'Active (no DLLs)' } elseif ($e.Enabled) { 'Enabled' } else { 'Disabled' }
         [void]$it.SubItems.Add($status)
+        $ld = Get-PmpEntryLoader $e
+        [void]$it.SubItems.Add($(if ($ld) { $ld } else { '-' }))
         [void]$it.SubItems.Add([string]@($e.Files).Count)
         [void]$it.SubItems.Add($(if ($e.ModId) { "#$($e.ModId)" } else { 'manual' }))
         [void]$it.SubItems.Add([string]$e.InstalledAt)
@@ -1111,7 +1124,7 @@ function Update-RequirementDetails {
     if ($row.Req.Notes) { $lines += ''; $lines += "Author's note:"; $lines += $row.Req.Notes }
     if ($row.State -eq 'Unknown') { $lines += ''; $lines += 'This is an off-site download this app cannot detect. Open the page and check it is installed.' }
     if ($row.Req.Loader -and $row.State -eq 'Missing') { $lines += ''; $lines += "Links to $($row.Req.Loader) are also in Settings." }
-    $rq.Detail.Text = $lines -join "`r`n"
+    $rq.Detail.Text = ConvertTo-CrLf ($lines -join "`n")
 }
 
 # Jumps to a mod in the Browse tab so a file can be picked and installed.
@@ -1119,6 +1132,7 @@ function Select-BrowseMod([int]$ModId) {
     $m = $script:AllMods | Where-Object { $_.ModId -eq $ModId } | Select-Object -First 1
     if (-not $m) { Start-Process (Get-NexusModPageUrl $ModId); Set-Status "Mod #$ModId is not in the loaded list; opened its Nexus page."; return }
     if ($m.Adult -and -not $script:AdultCheck.Checked) { $script:AdultCheck.Checked = $true }
+    if (-not (Test-PmpLoaderFilter $m.Loaders $script:LoaderFilters[[string]$script:LoaderCombo.SelectedItem])) { $script:LoaderCombo.SelectedIndex = 0 }
     $script:SearchTimer.Stop(); $script:SearchBox.Text = ''; Update-ModList
     Select-Tab 'Browse'
     foreach ($i in $script:ModList.Items) { $i.Selected = ($i.Tag.ModId -eq $ModId); if ($i.Selected) { $i.EnsureVisible() } }
@@ -1180,6 +1194,19 @@ function Invoke-PostInstallChecks($Entry) {
     }
 }
 
+# Play: warn about problems that stop mods from loading (missing / doubled loader, duplicate assemblies) first.
+function Invoke-PlayGame {
+    if (-not (Assert-GameFolder)) { return }
+    $bad = @()
+    try { $bad = @((Get-PmpConflicts $script:Config.GamePath) | Where-Object { $_.Severity -eq 'Error' }) } catch { }
+    if ($bad.Count -and -not $script:TestMode) {
+        $list = @($bad | ForEach-Object { "  - $($_.Title)" }) -join "`n"
+        $ans = Show-Msg "Some mods may not load:`n`n$list`n`nYes = play anyway`nNo = open the conflict resolver`nCancel = do nothing" 'Warning' 'YesNoCancel'
+        if ($ans -eq 'No') { Show-ConflictsDialog; return }
+        if ($ans -ne 'Yes') { return }
+    }
+    try { Set-Status (Start-PmpGame $script:Config.GamePath) } catch { Show-Error $_ }
+}
 # ---------------------------------------------------------------- build the window
 
 # Any error thrown inside an event handler ends up here: show it instead of the default crash dialog.
@@ -1205,8 +1232,8 @@ try {
 } catch { }
 
 # top bar
-$top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 40; ColumnCount = 6; RowCount = 1; Padding = (New-Object Windows.Forms.Padding(6, 4, 6, 0)) }
-foreach ($w in @('AutoSize', 'Percent', 'AutoSize', 'AutoSize', 'AutoSize', 'AutoSize')) {
+$top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 40; ColumnCount = 7; RowCount = 1; Padding = (New-Object Windows.Forms.Padding(6, 4, 6, 0)) }
+foreach ($w in @('AutoSize', 'Percent', 'AutoSize', 'AutoSize', 'AutoSize', 'AutoSize', 'AutoSize')) {
     if ($w -eq 'Percent') { [void]$top.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 100))) } else { [void]$top.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('AutoSize'))) }
 }
 $script:GameBox = New-Ctl TextBox @{ Dock = 'Fill'; ReadOnly = $true; Margin = (New-Object Windows.Forms.Padding(2, 6, 4, 2)) }
@@ -1214,9 +1241,11 @@ $changeBtn = New-Button 'Browse...'
 $script:AccountLabel = New-Label ''
 $script:AccountLabel.Margin = New-Object Windows.Forms.Padding(18, 9, 6, 2)
 $script:DarkCheck = New-Ctl CheckBox @{ Text = 'Dark mode'; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(10, 8, 8, 2)) }
+$playBtn = New-Button 'Play The Precinct'
+$playBtn.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
 $settingsBtn = New-Button 'Settings' 90
 $top.Controls.Add((New-Label 'Game folder:'), 0, 0); $top.Controls.Add($script:GameBox, 1, 0); $top.Controls.Add($changeBtn, 2, 0)
-$top.Controls.Add($script:AccountLabel, 3, 0); $top.Controls.Add($script:DarkCheck, 4, 0); $top.Controls.Add($settingsBtn, 5, 0)
+$top.Controls.Add($script:AccountLabel, 3, 0); $top.Controls.Add($script:DarkCheck, 4, 0); $top.Controls.Add($playBtn, 5, 0); $top.Controls.Add($settingsBtn, 6, 0)
 
 # status bar
 $status = New-Ctl StatusStrip
@@ -1253,14 +1282,18 @@ $script:AdultCheck = New-Ctl CheckBox @{ Text = 'Show adult content'; AutoSize =
 $refreshBtn = New-Button 'Refresh'
 $script:CountLabel = New-Label ''
 $script:CountLabel.Tag = 'dim'
-$sf.Controls.AddRange(@((New-Label 'Search:'), $script:SearchBox, $script:AdultCheck, $refreshBtn, $script:CountLabel))
+$script:LoaderCombo = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 130; Margin = (New-Object Windows.Forms.Padding(2, 6, 12, 2)) }
+foreach ($k in $script:LoaderFilters.Keys) { [void]$script:LoaderCombo.Items.Add($k) }
+$script:LoaderCombo.SelectedIndex = 0
+foreach ($k in $script:LoaderFilters.Keys) { if ($script:LoaderFilters[$k] -eq $script:Config.LoaderFilter) { $script:LoaderCombo.SelectedItem = $k } }
+$sf.Controls.AddRange(@((New-Label 'Search:'), $script:SearchBox, (New-Label 'Loader:'), $script:LoaderCombo, $script:AdultCheck, $refreshBtn, $script:CountLabel))
 
 $split = New-Ctl SplitContainer @{ Dock = 'Fill'; SplitterWidth = 6 }
 $script:ModList = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
-Add-Columns $script:ModList @('Name', 260, 'Author', 120, 'Version', 65, 'Endorse', 62, 'Downloads', 75, 'Updated', 85)
+Add-Columns $script:ModList @('Name', 240, 'Author', 110, 'Version', 60, 'Endorse', 58, 'Downloads', 72, 'Updated', 80, 'Loader', 85)
 $split.Panel1.Controls.Add($script:ModList)
 
-$rt = New-Table 1 @('210', '30', '22', '78', '28', '*', '86', '40')
+$rt = New-Table 1 @('190', '30', '22', '*', '40')
 $script:Picture = New-Ctl PictureBox @{ Dock = 'Fill'; SizeMode = 'Zoom'; BackColor = [Drawing.Color]::FromArgb(32, 32, 36) }
 $script:ModTitle = New-Ctl Label @{ Dock = 'Fill'; Font = (New-Object Drawing.Font('Segoe UI', 11, [Drawing.FontStyle]::Bold)); AutoEllipsis = $true; Text = 'Select a mod' }
 $script:ModLink = New-Ctl LinkLabel @{ Dock = 'Fill'; Text = '' }
@@ -1278,7 +1311,14 @@ $installBtn.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::B
 $filePageBtn = New-Button 'Open file page on Nexus'
 $reqBtn = New-Button 'Requirements...'
 $bf.Controls.AddRange(@($installBtn, $filePageBtn, $reqBtn))
-$i = 0; foreach ($c in @($script:Picture, $script:ModTitle, $script:ModLink, $script:ModSummary, $fh, $script:FileList, $script:FileDesc, $bf)) { $rt.Controls.Add($c, 0, $i); $i++ }
+# description and files share a split the user can drag, so a long description is never squeezed into a few lines
+$script:DescSplit = New-Ctl SplitContainer @{ Dock = 'Fill'; Orientation = 'Horizontal'; SplitterWidth = 6 }
+$script:DescSplit.Panel1.Controls.Add($script:ModSummary)
+$ft = New-Table 1 @('28', '*', '96')
+$ft.Padding = New-Object Windows.Forms.Padding(0)
+$ft.Controls.Add($fh, 0, 0); $ft.Controls.Add($script:FileList, 0, 1); $ft.Controls.Add($script:FileDesc, 0, 2)
+$script:DescSplit.Panel2.Controls.Add($ft)
+$i = 0; foreach ($c in @($script:Picture, $script:ModTitle, $script:ModLink, $script:DescSplit, $bf)) { $rt.Controls.Add($c, 0, $i); $i++ }
 $split.Panel2.Controls.Add($rt)
 $bt.Controls.Add($sf, 0, 0); $bt.Controls.Add($split, 0, 1)
 $browseTab.Controls.Add($bt)
@@ -1297,7 +1337,7 @@ $openModsBtn = New-Button 'Open Mods folder'
 $openLogBtn = New-Button 'Open loader log'
 $ib.Controls.AddRange(@($fromFileBtn, $script:ToggleButton, $script:UninstallButton, $conflictBtn, $instReqBtn, $openGameBtn, $openModsBtn, $openLogBtn))
 $script:InstList = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
-Add-Columns $script:InstList @('Mod', 330, 'Version', 80, 'Status', 110, 'Files', 50, 'Nexus', 70, 'Installed', 130)
+Add-Columns $script:InstList @('Mod', 330, 'Version', 80, 'Status', 110, 'Loader', 95, 'Files', 50, 'Nexus', 70, 'Installed', 130)
 $script:InstFiles = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Both'; WordWrap = $false
     Font = (New-Object Drawing.Font('Consolas', 9)); BackColor = [Drawing.SystemColors]::Window }
 $it.Controls.Add($ib, 0, 0); $it.Controls.Add($script:InstList, 0, 1); $it.Controls.Add((New-Label 'Files installed by the selected mod (paths relative to the game folder):'), 0, 2); $it.Controls.Add($script:InstFiles, 0, 3)
@@ -1313,6 +1353,7 @@ $script:Form.Controls.Add($status)
 
 $changeBtn.Add_Click({ Select-GameFolder })
 $settingsBtn.Add_Click({ Show-SettingsDialog; Update-AccountLabel; Update-GameLabel })
+$playBtn.Add_Click({ Invoke-PlayGame })
 $reqBtn.Add_Click({
     $m = $script:CurrentMod
     if (-not $m) { [void](Show-Msg 'Select a mod first.'); return }
@@ -1326,6 +1367,10 @@ $script:SearchTimer = New-Object Windows.Forms.Timer
 $script:SearchTimer.Interval = 250
 $script:SearchTimer.Add_Tick({ $script:SearchTimer.Stop(); Update-ModList })
 $script:SearchBox.Add_TextChanged({ $script:SearchTimer.Stop(); $script:SearchTimer.Start() })
+$script:LoaderCombo.Add_SelectedIndexChanged({
+    $script:Config.LoaderFilter = $script:LoaderFilters[[string]$script:LoaderCombo.SelectedItem]; Save-PmpConfig $script:Config
+    if ($script:ModList) { Update-ModList }
+})
 $script:AdultCheck.Add_CheckedChanged({
     $script:Config.ShowAdult = $script:AdultCheck.Checked; Save-PmpConfig $script:Config; Update-ModList
 })
@@ -1345,7 +1390,7 @@ $script:ModLink.Add_LinkClicked({ if ($script:ModLink.Tag) { Start-Process $scri
 $script:OldCheck.Add_CheckedChanged({ Update-FileList })
 $script:FileList.Add_SelectedIndexChanged({
     $f = Get-SelectedFile
-    $script:FileDesc.Text = if ($f) { $f.Description } else { '' }
+    $script:FileDesc.Text = if ($f) { ConvertTo-CrLf $f.Description } else { '' }
 })
 $script:FileList.Add_DoubleClick({ Start-NexusInstall })
 $installBtn.Add_Click({ Start-NexusInstall })
@@ -1391,6 +1436,7 @@ $script:DarkCheck.Add_CheckedChanged({
 
 $script:Form.Add_Load({
     $split.SplitterDistance = [int]($split.Width * 0.5)
+    $script:DescSplit.SplitterDistance = [int]($script:DescSplit.Height * 0.42)
     # first run follows the Windows app theme; after that the saved choice wins
     $theme = if ($script:Config.Theme) { $script:Config.Theme } elseif (Test-WindowsDarkMode) { 'Dark' } else { 'Light' }
     $script:DarkCheck.Checked = ($theme -eq 'Dark')
@@ -1435,6 +1481,9 @@ function Invoke-SelfTestSteps {
     $script:SearchBox.Text = 'overhaul'
     $deadline = (Get-Date).AddSeconds(1); while ((Get-Date) -lt $deadline) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
     Write-TestLog "search 'overhaul' -> $($script:ModList.Items.Count) rows"
+    $counts = foreach ($k in $script:LoaderFilters.Keys) { $script:LoaderCombo.SelectedItem = $k; "$k=$($script:ModList.Items.Count)" }
+    $script:LoaderCombo.SelectedIndex = 0
+    Write-TestLog "loader filter (search 'overhaul'): $($counts -join ', ')"
     $script:SearchBox.Text = ''
     $deadline = (Get-Date).AddSeconds(1); while ((Get-Date) -lt $deadline) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
     $target = $null
@@ -1444,6 +1493,7 @@ function Invoke-SelfTestSteps {
     $deadline = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $deadline -and (-not $script:Picture.Image -or $script:FileList.Items.Count -eq 0)) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
     Write-TestLog "files listed for selected mod: $($script:FileList.Items.Count)"
+    Write-TestLog "description shown: $($script:ModSummary.Text.Length) chars, $($script:ModSummary.Lines.Count) lines"
     foreach ($theme in @('Light', 'Dark')) {
         $script:DarkCheck.Checked = ($theme -eq 'Dark')
         Select-Tab 'Browse'
