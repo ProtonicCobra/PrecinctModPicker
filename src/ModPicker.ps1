@@ -76,6 +76,25 @@ function New-Button([string]$Text, [int]$Width = 0) {
 
 function New-Label([string]$Text) { New-Ctl Label @{ Text = $Text; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(2, 8, 4, 2)) } }
 
+# Wrapping labels (AutoSize + a MaximumSize width) only wrap at that fixed width. Keep it equal to the space
+# their container really has, so text rewraps when a window is resized instead of being cut off or wrapping early.
+function Update-WrapLabels($Ctl) {
+    foreach ($c in $Ctl.Controls) {
+        if ($c -is [Windows.Forms.Label] -and $c.AutoSize -and $c.MaximumSize.Width -gt 0 -and $c.Parent) {
+            $p = $c.Parent
+            $w = $p.ClientSize.Width - $p.Padding.Horizontal - $c.Margin.Horizontal
+            if ($p -is [Windows.Forms.ScrollableControl] -and $p.AutoScroll) { $w -= [Windows.Forms.SystemInformation]::VerticalScrollBarWidth }
+            if ($w -gt 80 -and $c.MaximumSize.Width -ne $w) { $c.MaximumSize = New-Object Drawing.Size($w, 0) }
+        }
+        if ($c.Controls.Count) { Update-WrapLabels $c }
+    }
+}
+
+function Enable-WrapLabels($Window) {
+    $Window.Add_Load({ Update-WrapLabels $this })
+    $Window.Add_Resize({ Update-WrapLabels $this })
+}
+
 function Add-Columns($ListView, [object[]]$Cols) {
     for ($i = 0; $i -lt $Cols.Count; $i += 2) { [void]$ListView.Columns.Add($Cols[$i], $Cols[$i + 1]) }
 }
@@ -133,8 +152,9 @@ function Update-AccountLabel {
 }
 
 function Show-ApiKeyDialog {
-    $dlg = New-Ctl Form @{ Text = 'Nexus Mods API key'; Size = (New-Object Drawing.Size(560, 270)); FormBorderStyle = 'FixedDialog'
+    $dlg = New-Ctl Form @{ Text = 'Nexus Mods API key'; Size = (New-Object Drawing.Size(560, 300)); FormBorderStyle = 'FixedDialog'
         StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; Font = $script:Form.Font }
+    Enable-WrapLabels $dlg
     $t = New-Table 1 @('auto', '26', '34', '*', '40')
     $info = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(520, 0)); Text = (
         "Paste your Nexus Mods personal API key (Nexus site > Settings > API Keys > Personal API Key).`n" +
@@ -582,6 +602,7 @@ function Get-OverlapText($Item) {
 function Show-PreviewDialog($Plan, [hashtable]$Info) {
     $dlg = New-Ctl Form @{ Text = 'Install preview'; Size = (New-Object Drawing.Size(1040, 500)); StartPosition = 'CenterParent'
         MinimizeBox = $false; Font = $script:Form.Font; MinimumSize = (New-Object Drawing.Size(600, 320)) }
+    Enable-WrapLabels $dlg
     $t = New-Table 2 @('34', 'auto', '*', '42')
     [void]$t.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('AutoSize')))
     [void]$t.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 100)))
@@ -766,6 +787,7 @@ function New-Dialog([string]$Text, [int]$W, [int]$H, [bool]$Sizable = $true) {
         Font = $script:Form.Font; ShowInTaskbar = $false }
     if ($Sizable) { $d.MinimumSize = New-Object Drawing.Size([int]($W * 0.7), [int]($H * 0.7)) } else { $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false }
     if ($script:Form.Icon) { $d.Icon = $script:Form.Icon }
+    Enable-WrapLabels $d
     return $d
 }
 
@@ -872,7 +894,7 @@ function Show-SettingsDialog {
 
     $items = @(
         (New-Header 'Nexus Mods account'), $s.Account, $f1,
-        (New-Note "The key is checked with Nexus, then stored encrypted with Windows DPAPI in $($script:PmpDataDir)\apikey.dat - only your Windows account can read it."),
+        (New-Note "The key is checked with Nexus, then stored encrypted with Windows DPAPI; only your Windows account can read it.`nFile: $($script:PmpDataDir)\apikey.dat"),
         (New-Header 'nxm:// download links'), $s.Nxm, $s.Prev, $f2,
         (New-Note "Free Nexus accounts can only download through 'Mod Manager Download' (nxm://) links. When this app handles them, links for other games still go to the previous handler (e.g. Vortex)."),
         (New-Header 'Storage'), $s.Portable, $s.DataDir, $openData,
@@ -1005,7 +1027,7 @@ function Show-ConflictsDialog([string]$FocusId) {
         Text = 'Checks installed mods for files that more than one mod writes, the same mod installed twice, duplicate DLL assemblies (also ones this app did not install) and mod loader problems.' }
     $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
     Add-Columns $lv @('Type', 80, 'Conflict', 470, 'Mods involved', 340)
-    $detail = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Both'; WordWrap = $false; Font = (New-Object Drawing.Font('Consolas', 9)) }
+    $detail = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical'; WordWrap = $true; Font = (New-Object Drawing.Font('Consolas', 9)) }
     $act = New-Flow
     $lbl = New-Label ''
     $combo = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 330; Margin = (New-Object Windows.Forms.Padding(2, 6, 6, 2)) }
