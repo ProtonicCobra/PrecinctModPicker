@@ -17,10 +17,22 @@ $script:PmpGameExe      = 'Precinct.exe'
 $script:PmpScriptDir    = $PSScriptRoot
 # Set by PrecinctModPicker.exe when the scripts run embedded in it; empty when run as .ps1.
 if (-not (Get-Variable -Name PmpExePath -Scope Global -ErrorAction SilentlyContinue)) { $global:PmpExePath = $null }
-$script:PmpDataDir      = if ($env:PMP_DATADIR) { $env:PMP_DATADIR } else { Join-Path $env:APPDATA 'PrecinctModPicker' }
+# Portable mode: when a PrecinctModPicker-data folder sits next to the exe (next to src\ when run as .ps1), all data lives there.
+$script:PmpAppDir       = if ($global:PmpExePath) { Split-Path -Parent $global:PmpExePath } else { Split-Path -Parent $PSScriptRoot }
+$script:PmpPortableDir  = Join-Path $script:PmpAppDir 'PrecinctModPicker-data'
+$script:PmpRoamingDir   = Join-Path $env:APPDATA 'PrecinctModPicker'
+$script:PmpDataOverride = [bool]$env:PMP_DATADIR
+$script:PmpIsPortable   = (-not $script:PmpDataOverride) -and (Test-Path -LiteralPath $script:PmpPortableDir -PathType Container)
+$script:PmpDataDir      = if ($env:PMP_DATADIR) { $env:PMP_DATADIR } elseif ($script:PmpIsPortable) { $script:PmpPortableDir } else { $script:PmpRoamingDir }
 $script:PmpEntropy      = [Text.Encoding]::UTF8.GetBytes('PrecinctModPicker.apikey.v1')
-$script:PmpDestinations = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'Game folder', 'Skip')
-$script:PmpMergeDirs    = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'MelonLoader', 'Precinct_Data')
+$script:PmpDestinations = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'BepInEx plugins', 'Game folder', 'Skip')
+$script:PmpMergeDirs    = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'MelonLoader', 'BepInEx', 'Precinct_Data')
+$script:PmpLoaderLinks  = @(
+    @{ Loader = 'MelonLoader'; Text = 'MelonLoader releases (GitHub)';                    Url = 'https://github.com/LavaGang/MelonLoader/releases' }
+    @{ Loader = 'MelonLoader'; Text = 'MelonLoader wiki and install guide';               Url = 'https://melonwiki.xyz' }
+    @{ Loader = 'BepInEx';     Text = 'BepInEx 6 bleeding-edge builds (pick Unity IL2CPP x64)'; Url = 'https://builds.bepinex.dev/projects/bepinex_be' }
+    @{ Loader = 'BepInEx';     Text = 'BepInEx on GitHub';                                Url = 'https://github.com/BepInEx/BepInEx' }
+)
 $script:PmpDocExts      = @('.txt', '.md', '.pdf', '.url', '.htm', '.html', '.rtf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.nfo', '.lnk')
 $script:PmpConfigExts   = @('.cfg', '.toml', '.json', '.ini', '.xml', '.yaml', '.yml')
 $script:PmpArchiveExts  = @('.zip', '.7z', '.rar')
@@ -85,6 +97,53 @@ function Get-PmpApiKey {
 function Remove-PmpApiKey {
     $p = Join-Path $script:PmpDataDir 'apikey.dat'
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+}
+
+# ---------------------------------------------------------------- portable mode
+
+# Copies the data folder (not staging, queue or the downloads cache). Returns the number of files copied.
+function Copy-PmpDataTree([string]$From, [string]$To) {
+    New-Item -ItemType Directory -Force -Path $To | Out-Null
+    if (-not (Test-Path -LiteralPath $From)) { return 0 }
+    $root = [IO.Path]::GetFullPath($From).TrimEnd('\') + '\'
+    $n = 0
+    foreach ($f in (Get-ChildItem -LiteralPath $From -Recurse -Force -File)) {
+        $rel = $f.FullName.Substring($root.Length)
+        if ($rel -like 'staging\*' -or $rel -like 'queue\*' -or $rel -like 'downloads\*') { continue }
+        $dst = Join-Path $To $rel
+        New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($dst)) | Out-Null
+        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+        $n++
+    }
+    return $n
+}
+
+# Copies %APPDATA%\PrecinctModPicker next to the app. The app must restart to use it.
+function Enable-PmpPortableMode {
+    if ($script:PmpDataOverride) { throw 'PMP_DATADIR is set, so portable mode is not available.' }
+    if (Test-Path -LiteralPath $script:PmpPortableDir) { return [pscustomobject]@{ Path = $script:PmpPortableDir; Files = 0 } }
+    $probe = Join-Path $script:PmpAppDir ('.pmp-write-test-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+    try { Write-PmpText $probe 'x'; Remove-Item -LiteralPath $probe -Force }
+    catch { throw "Cannot write to $($script:PmpAppDir). Move PrecinctModPicker.exe to a folder you can write to (not Program Files) and try again." }
+    try { $n = Copy-PmpDataTree $script:PmpRoamingDir $script:PmpPortableDir }
+    catch { Remove-Item -LiteralPath $script:PmpPortableDir -Recurse -Force -ErrorAction SilentlyContinue; throw }
+    return [pscustomobject]@{ Path = $script:PmpPortableDir; Files = $n }
+}
+
+# Copies the portable data back to %APPDATA% and renames the portable folder (kept as a backup, not deleted).
+function Disable-PmpPortableMode {
+    if (-not (Test-Path -LiteralPath $script:PmpPortableDir)) { return [pscustomobject]@{ Path = $script:PmpRoamingDir; Files = 0; OldFolder = $null } }
+    $n = Copy-PmpDataTree $script:PmpPortableDir $script:PmpRoamingDir
+    $old = 'PrecinctModPicker-data.off-' + (Get-Date).ToString('yyyyMMdd-HHmmss')
+    Rename-Item -LiteralPath $script:PmpPortableDir -NewName $old
+    return [pscustomobject]@{ Path = $script:PmpRoamingDir; Files = $n; OldFolder = (Join-Path $script:PmpAppDir $old) }
+}
+
+# Command line that starts this app again (used after switching portable mode).
+function Get-PmpRestartCommand {
+    if ($global:PmpExePath) { return @{ Exe = $global:PmpExePath; Arguments = '' } }
+    $ps = Join-Path $PSHOME 'powershell.exe'
+    return @{ Exe = $ps; Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $script:PmpScriptDir 'ModPicker.ps1')`"" }
 }
 
 # ---------------------------------------------------------------- game folder detection
@@ -616,22 +675,33 @@ function Get-PmpContentRoot([string]$Dir) {
     return $cur
 }
 
-function Get-PmpDefaultDestination($Item, [bool]$HasDllSibling) {
+# Loader: 'MelonLoader' (default) or 'BepInEx' - where loose .dll files go.
+function Get-PmpDefaultDestination($Item, [bool]$HasDllSibling, [string]$Loader = 'MelonLoader') {
+    $modDest = if ($Loader -eq 'BepInEx') { 'BepInEx plugins' } else { 'Mods' }
     if ($Item.PSIsContainer) {
         if ($script:PmpMergeDirs -contains $Item.Name) { return 'Game folder' }
-        return 'Mods'
+        return $modDest
     }
     $ext = $Item.Extension.ToLowerInvariant()
-    if ($ext -eq '.dll') { return 'Mods' }
+    if ($ext -eq '.dll') { return $modDest }
     if (Test-PmpDocFile $Item.Name) { return 'Skip' }
-    if ($script:PmpConfigExts -contains $ext) { return 'UserData' }
+    if ($script:PmpConfigExts -contains $ext) { if ($Loader -eq 'BepInEx') { return $modDest } return 'UserData' }
     if ($ext -eq '.exe' -or $ext -eq '.bat' -or $ext -eq '.cmd') { return 'Skip' }
-    if ($HasDllSibling) { return 'Mods' }
+    if ($HasDllSibling) { return $modDest }
     return 'Skip'
 }
 
+# Guesses the loader a download is built for: from its file name, else from what is installed in the game folder.
+function Get-PmpPreferredLoader([string]$GamePath, [string]$Hint) {
+    if ($Hint -match '(?i)bepinex|\bbie\b') { return 'BepInEx' }
+    if ($Hint -match '(?i)melon') { return 'MelonLoader' }
+    $l = Get-PmpLoaderInfo $GamePath
+    if ($l.BepInEx.Installed -and -not $l.MelonLoader.Installed) { return 'BepInEx' }
+    return 'MelonLoader'
+}
+
 # Returns the top-level items of the extracted content, each with a suggested destination.
-function Get-PmpInstallPlan([string]$ContentRoot) {
+function Get-PmpInstallPlan([string]$ContentRoot, [string]$Loader = 'MelonLoader') {
     $items = @(Get-ChildItem -LiteralPath $ContentRoot -Force | Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name)
     $hasDll = [bool]($items | Where-Object { -not $_.PSIsContainer -and $_.Extension -ieq '.dll' })
     $plan = New-Object System.Collections.ArrayList
@@ -640,9 +710,11 @@ function Get-PmpInstallPlan([string]$ContentRoot) {
             $n = @(Get-ChildItem -LiteralPath $it.FullName -Recurse -Force -File).Count
             "folder, $n file(s)"
         } else { Format-PmpSize $it.Length }
+        $dest = Get-PmpDefaultDestination $it $hasDll $Loader
+        # a bare "plugins" folder from a BepInEx mod goes under BepInEx\
+        if ($it.PSIsContainer -and $it.Name -ieq 'plugins' -and $Loader -eq 'BepInEx') { $dest = 'BepInEx plugins'; $detail += ' (contents)' }
         [void]$plan.Add([pscustomobject]@{
-            Name = $it.Name; Path = $it.FullName; IsDir = [bool]$it.PSIsContainer; Detail = $detail
-            Destination = (Get-PmpDefaultDestination $it $hasDll)
+            Name = $it.Name; Path = $it.FullName; IsDir = [bool]$it.PSIsContainer; Detail = $detail; Destination = $dest
         })
     }
     return , $plan
@@ -650,13 +722,45 @@ function Get-PmpInstallPlan([string]$ContentRoot) {
 
 function Get-PmpDestinationBase([string]$GamePath, [string]$Destination) {
     switch ($Destination) {
-        'Mods'        { return (Join-Path $GamePath 'Mods') }
-        'UserData'    { return (Join-Path $GamePath 'UserData') }
-        'UserLibs'    { return (Join-Path $GamePath 'UserLibs') }
-        'Plugins'     { return (Join-Path $GamePath 'Plugins') }
-        'Game folder' { return $GamePath }
-        default       { return $null }
+        'Mods'            { return (Join-Path $GamePath 'Mods') }
+        'UserData'        { return (Join-Path $GamePath 'UserData') }
+        'UserLibs'        { return (Join-Path $GamePath 'UserLibs') }
+        'Plugins'         { return (Join-Path $GamePath 'Plugins') }
+        'BepInEx plugins' { return (Join-Path $GamePath 'BepInEx\plugins') }
+        'Game folder'     { return $GamePath }
+        default           { return $null }
     }
+}
+
+# Every file a plan item would write: list of @(source, destination-full-path).
+function Get-PmpPlanItemTargets([string]$GamePath, $Item) {
+    $pairs = New-Object System.Collections.ArrayList
+    $base = Get-PmpDestinationBase $GamePath $Item.Destination
+    if (-not $base) { return , $pairs }
+    if ($Item.IsDir) {
+        # a "plugins" folder sent to BepInEx plugins is merged (not nested as plugins\plugins)
+        $target = if ($Item.Destination -eq 'BepInEx plugins' -and $Item.Name -ieq 'plugins') { $base } else { Join-Path $base $Item.Name }
+        $srcRoot = [IO.Path]::GetFullPath($Item.Path).TrimEnd('\') + '\'
+        foreach ($f in (Get-ChildItem -LiteralPath $Item.Path -Recurse -Force -File)) {
+            [void]$pairs.Add(@($f.FullName, (Join-Path $target $f.FullName.Substring($srcRoot.Length))))
+        }
+    } else {
+        [void]$pairs.Add(@($Item.Path, (Join-Path $base $Item.Name)))
+    }
+    return , $pairs
+}
+
+# Installed mods whose files this plan item would overwrite (names, distinct).
+function Get-PmpPlanItemOverlaps([string]$GamePath, $Item, $Manifest) {
+    $names = New-Object System.Collections.ArrayList
+    if (-not $GamePath -or -not $Manifest -or $Manifest.Count -eq 0) { return , $names }
+    $owners = Get-PmpFileOwners $Manifest
+    foreach ($pair in (Get-PmpPlanItemTargets $GamePath $Item)) {
+        try { $rel = Get-PmpRelativePath $GamePath $pair[1] } catch { continue }
+        $o = $owners[$rel.ToLowerInvariant()]
+        if ($o) { foreach ($e in $o.Owners) { if (-not ($names -contains [string]$e.Name)) { [void]$names.Add([string]$e.Name) } } }
+    }
+    return , $names
 }
 
 # ---------------------------------------------------------------- manifest / install / uninstall
@@ -686,6 +790,7 @@ function Get-PmpRelativePath([string]$GamePath, [string]$Full) {
 <#
   Plan: items from Get-PmpInstallPlan (Destination possibly changed by the user).
   Info: @{ Name; Version; ModId; FileId; FileName }
+  Files shared with mods installed earlier are recorded in data\versions\<id>\ so the conflict resolver can switch between them.
 #>
 function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
     if (-not (Test-Path -LiteralPath $GamePath)) { throw "Game folder not found: $GamePath" }
@@ -696,19 +801,10 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
     $backups = New-Object System.Collections.ArrayList
     $dirs = New-Object System.Collections.ArrayList
     $pairs = New-Object System.Collections.ArrayList
+    $man = Get-PmpManifest
+    $owners = Get-PmpFileOwners $man
 
-    foreach ($it in $Plan) {
-        $base = Get-PmpDestinationBase $GamePath $it.Destination
-        if (-not $base) { continue }
-        if ($it.IsDir) {
-            $srcRoot = [IO.Path]::GetFullPath($it.Path).TrimEnd('\') + '\'
-            foreach ($f in (Get-ChildItem -LiteralPath $it.Path -Recurse -Force -File)) {
-                [void]$pairs.Add(@($f.FullName, (Join-Path (Join-Path $base $it.Name) $f.FullName.Substring($srcRoot.Length))))
-            }
-        } else {
-            [void]$pairs.Add(@($it.Path, (Join-Path $base $it.Name)))
-        }
-    }
+    foreach ($it in $Plan) { foreach ($pair in (Get-PmpPlanItemTargets $GamePath $it)) { [void]$pairs.Add($pair) } }
     if ($pairs.Count -eq 0) { throw 'Nothing to install: every item is set to Skip.' }
 
     foreach ($pair in $pairs) {
@@ -723,22 +819,32 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
             $mr = Get-PmpRelativePath $GamePath $m
             if (-not ($dirs -contains $mr)) { [void]$dirs.Add($mr) }
         }
+        $shared = $owners[$rel.ToLowerInvariant()]
+        if ($shared) {
+            # keep the current winner's copy so it can be chosen again later; the newest install wins for now
+            $eff = Get-PmpEffectiveOwner $shared.Owners $rel
+            $disk = Get-PmpDiskPath $GamePath $rel
+            if ($disk -and -not (Test-Path -LiteralPath (Get-PmpVersionPath $eff.Id $rel))) { [void](Save-PmpVersion $eff.Id $rel $disk) }
+            foreach ($o in $shared.Owners) { Set-PmpProp $o 'Prefer' @(@($o.Prefer) | Where-Object { $_ -and -not $_.Equals($rel, [StringComparison]::OrdinalIgnoreCase) }) }
+        }
         if ((Test-Path -LiteralPath $dst) -and -not ($backups | Where-Object { $_.Path -eq $rel })) {
             $bk = Join-Path $backupRoot $rel
             New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($bk)) | Out-Null
             Copy-Item -LiteralPath $dst -Destination $bk -Force
             [void]$backups.Add([pscustomobject]@{ Path = $rel; Backup = $rel })
         }
+        # a disabled copy from another mod would otherwise sit next to the new file
+        if ($shared -and (Test-Path -LiteralPath "$dst.disabled")) { Remove-Item -LiteralPath "$dst.disabled" -Force }
         Copy-Item -LiteralPath $src -Destination $dst -Force
+        if ($shared) { [void](Save-PmpVersion $id $rel $src) }
         if (-not ($files -contains $rel)) { [void]$files.Add($rel) }
     }
 
     $entry = [pscustomobject]@{
         Id = $id; Name = $Info.Name; Version = $Info.Version; ModId = $Info.ModId; FileId = $Info.FileId
         FileName = $Info.FileName; InstalledAt = (Get-Date).ToString('yyyy-MM-dd HH:mm'); Enabled = $true
-        Files = @($files); Backups = @($backups); Dirs = @($dirs)
+        Files = @($files); Backups = @($backups); Dirs = @($dirs); Prefer = @()
     }
-    $man = Get-PmpManifest
     [void]$man.Add($entry)
     Save-PmpManifest $man
     return $entry
@@ -749,6 +855,85 @@ function Test-PmpEntryHasFile($Entry, [string]$Rel) {
     return $false
 }
 
+# Sets a property on a manifest entry (entries read from JSON may lack newer properties such as Prefer).
+function Set-PmpProp($Obj, [string]$Name, $Value) {
+    if ($Obj.PSObject.Properties[$Name]) { $Obj.$Name = $Value } else { $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value }
+}
+
+# lower-case relative path -> @{ Rel; Owners (entries in install order) }
+function Get-PmpFileOwners($Manifest) {
+    $map = @{}
+    foreach ($e in $Manifest) {
+        foreach ($f in @($e.Files)) {
+            if (-not $f) { continue }
+            $k = $f.ToLowerInvariant()
+            if (-not $map.ContainsKey($k)) { $map[$k] = @{ Rel = $f; Owners = (New-Object System.Collections.ArrayList) } }
+            if (-not ($map[$k].Owners -contains $e)) { [void]$map[$k].Owners.Add($e) }
+        }
+    }
+    return $map
+}
+
+function Test-PmpEntryPrefers($Entry, [string]$Rel) {
+    foreach ($f in @($Entry.Prefer)) { if ($f -and $f.Equals($Rel, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    return $false
+}
+
+# The mod whose copy of a shared file is on disk: the one chosen in the resolver, else the last one installed.
+function Get-PmpEffectiveOwner($Owners, [string]$Rel) {
+    foreach ($o in $Owners) { if (Test-PmpEntryPrefers $o $Rel) { return $o } }
+    return $Owners[$Owners.Count - 1]
+}
+
+function Get-PmpVersionPath([string]$Id, [string]$Rel) { return (Join-Path $script:PmpDataDir "versions\$Id\$Rel") }
+
+function Save-PmpVersion([string]$Id, [string]$Rel, [string]$Source) {
+    if (-not $Source -or -not (Test-Path -LiteralPath $Source)) { return $false }
+    $to = Get-PmpVersionPath $Id $Rel
+    New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null
+    Copy-Item -LiteralPath $Source -Destination $to -Force
+    return $true
+}
+
+# The file on disk for a relative path: itself, or its .disabled twin.
+function Get-PmpDiskPath([string]$GamePath, [string]$Rel) {
+    $full = Join-Path $GamePath $Rel
+    if (Test-Path -LiteralPath $full) { return $full }
+    if (Test-Path -LiteralPath "$full.disabled") { return "$full.disabled" }
+    return $null
+}
+
+# Puts a copy of Source at Rel; a .dll of a disabled mod goes in as .dll.disabled.
+function Set-PmpDiskFile([string]$GamePath, [string]$Rel, [string]$Source, [bool]$Enabled) {
+    $full = Join-Path $GamePath $Rel
+    $tmp = Join-Path $script:PmpDataDir ('staging\swap-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($tmp)) | Out-Null
+    Copy-Item -LiteralPath $Source -Destination $tmp -Force   # Source may be the file we are about to delete
+    foreach ($p in @($full, "$full.disabled")) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+    $to = if (-not $Enabled -and $Rel.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)) { "$full.disabled" } else { $full }
+    New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null
+    Move-Item -LiteralPath $tmp -Destination $to -Force
+}
+
+# Fills data\versions for shared files installed before 1.1.0: the file on disk belongs to the winner,
+# and each later mod's backup holds the copy of the mod installed just before it.
+function Update-PmpVersionStore([string]$GamePath, $Manifest) {
+    $owners = Get-PmpFileOwners $Manifest
+    foreach ($k in $owners.Keys) {
+        $o = $owners[$k]; $list = $o.Owners
+        if ($list.Count -lt 2) { continue }
+        $rel = $o.Rel
+        $eff = Get-PmpEffectiveOwner $list $rel
+        if (-not (Test-Path -LiteralPath (Get-PmpVersionPath $eff.Id $rel))) { [void](Save-PmpVersion $eff.Id $rel (Get-PmpDiskPath $GamePath $rel)) }
+        for ($i = 1; $i -lt $list.Count; $i++) {
+            $prev = $list[$i - 1]
+            if (Test-Path -LiteralPath (Get-PmpVersionPath $prev.Id $rel)) { continue }
+            $bk = @($list[$i].Backups) | Where-Object { $_ -and $_.Path -eq $rel } | Select-Object -First 1
+            if ($bk) { [void](Save-PmpVersion $prev.Id $rel (Join-Path $script:PmpDataDir "backups\$($list[$i].Id)\$($bk.Backup)")) }
+        }
+    }
+}
+
 function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
     $man = Get-PmpManifest
     $idx = -1
@@ -756,37 +941,51 @@ function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
     if ($idx -lt 0) { throw "Mod $Id is not in the manifest." }
     $e = $man[$idx]
     $backupRoot = Join-Path $script:PmpDataDir "backups\$Id"
-    $kept = 0
+    $owners = Get-PmpFileOwners $man
+    $kept = 0; $restored = 0
 
     foreach ($rel in @($e.Files)) {
         if (-not $rel) { continue }
         $bk = @($e.Backups) | Where-Object { $_ -and $_.Path -eq $rel } | Select-Object -First 1
-        # A mod installed later overwrote this file: leave it, and hand our backup (the original) over to that mod.
-        $owner = $null
-        for ($j = $man.Count - 1; $j -gt $idx; $j--) { if (Test-PmpEntryHasFile $man[$j] $rel) { $owner = $man[$j]; break } }
-        if ($owner) {
-            $kept++
-            $ownerBkRoot = Join-Path $script:PmpDataDir "backups\$($owner.Id)"
-            $ownerBk = @($owner.Backups) | Where-Object { $_ -and $_.Path -eq $rel } | Select-Object -First 1
-            if ($ownerBk) { Remove-Item -LiteralPath (Join-Path $ownerBkRoot $ownerBk.Backup) -Force -ErrorAction SilentlyContinue }
-            $owner.Backups = @(@($owner.Backups) | Where-Object { $_ -and $_.Path -ne $rel })
+        $all = $owners[$rel.ToLowerInvariant()].Owners
+        $others = @($all | Where-Object { $_.Id -ne $Id })
+        if ($others.Count -eq 0) {
+            $full = Join-Path $GamePath $rel
+            foreach ($p in @($full, "$full.disabled")) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
             if ($bk) {
-                $to = Join-Path $ownerBkRoot $rel
-                New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null
-                Move-Item -LiteralPath (Join-Path $backupRoot $bk.Backup) -Destination $to -Force
-                $owner.Backups = @($owner.Backups) + [pscustomobject]@{ Path = $rel; Backup = $rel }
+                $src = Join-Path $backupRoot $bk.Backup
+                if (Test-Path -LiteralPath $src) {
+                    New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($full)) | Out-Null
+                    Copy-Item -LiteralPath $src -Destination $full -Force
+                }
             }
             continue
         }
-        $full = Join-Path $GamePath $rel
-        foreach ($p in @($full, "$full.disabled")) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
-        if ($bk) {
-            $src = Join-Path $backupRoot $bk.Backup
-            if (Test-Path -LiteralPath $src) {
-                New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($full)) | Out-Null
-                Copy-Item -LiteralPath $src -Destination $full -Force
+        # Other mods use this file too.
+        $wasWinner = ((Get-PmpEffectiveOwner $all $rel).Id -eq $Id)
+        $next = $null
+        for ($j = $idx + 1; $j -lt $man.Count; $j++) { if (Test-PmpEntryHasFile $man[$j] $rel) { $next = $man[$j]; break } }
+        $fallback = $null
+        if ($next) {
+            # our backup is what was there before us: it becomes the backup of the next mod that installed this file
+            $nextBkRoot = Join-Path $script:PmpDataDir "backups\$($next.Id)"
+            $nextBk = @($next.Backups) | Where-Object { $_ -and $_.Path -eq $rel } | Select-Object -First 1
+            if ($nextBk) { Remove-Item -LiteralPath (Join-Path $nextBkRoot $nextBk.Backup) -Force -ErrorAction SilentlyContinue }
+            $next.Backups = @(@($next.Backups) | Where-Object { $_ -and $_.Path -ne $rel })
+            if ($bk -and (Test-Path -LiteralPath (Join-Path $backupRoot $bk.Backup))) {
+                $to = Join-Path $nextBkRoot $rel
+                New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null
+                Move-Item -LiteralPath (Join-Path $backupRoot $bk.Backup) -Destination $to -Force
+                $next.Backups = @($next.Backups) + [pscustomobject]@{ Path = $rel; Backup = $rel }
             }
+        } elseif ($bk) {
+            $fallback = Join-Path $backupRoot $bk.Backup   # we were the last: our backup is the previous mod's copy
         }
+        if (-not $wasWinner) { $kept++; continue }
+        $newWinner = Get-PmpEffectiveOwner $others $rel
+        $src = Get-PmpVersionPath $newWinner.Id $rel
+        if (-not (Test-Path -LiteralPath $src) -and $fallback -and $newWinner.Id -eq $others[$others.Count - 1].Id) { $src = $fallback }
+        if (Test-Path -LiteralPath $src) { Set-PmpDiskFile $GamePath $rel $src ([bool]$newWinner.Enabled); $restored++ } else { $kept++ }
     }
 
     # Remove directories we created, deepest first, if empty. Non-empty ones still used by a later mod are handed to it.
@@ -794,7 +993,8 @@ function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
         $full = Join-Path $GamePath $d
         if (-not (Test-Path -LiteralPath $full)) { continue }
         if (@(Get-ChildItem -LiteralPath $full -Force).Count -eq 0) { Remove-Item -LiteralPath $full -Force; continue }
-        for ($j = $man.Count - 1; $j -gt $idx; $j--) {
+        for ($j = $man.Count - 1; $j -ge 0; $j--) {
+            if ($j -eq $idx) { continue }
             $o = $man[$j]
             if (@($o.Files) | Where-Object { $_ -and $_.StartsWith($d + '\', [StringComparison]::OrdinalIgnoreCase) }) {
                 if (-not (@($o.Dirs) -contains $d)) { $o.Dirs = @($o.Dirs) + $d }
@@ -803,20 +1003,26 @@ function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
         }
     }
 
-    if (Test-Path -LiteralPath $backupRoot) { Remove-Item -LiteralPath $backupRoot -Recurse -Force }
+    foreach ($dir in @($backupRoot, (Join-Path $script:PmpDataDir "versions\$Id"))) {
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    }
     $man.RemoveAt($idx)
     Save-PmpManifest $man
-    return [pscustomobject]@{ Name = $e.Name; KeptForLaterMods = $kept }
+    return [pscustomobject]@{ Name = $e.Name; KeptForLaterMods = $kept; Restored = $restored }
 }
 
-# Enable/Disable renames every .dll the mod installed to .dll.disabled (MelonLoader only loads *.dll).
+# Enable/Disable renames every .dll the mod installed to .dll.disabled (MelonLoader and BepInEx only load *.dll).
+# A shared .dll is only renamed when this mod's copy is the one on disk.
 function Set-PmpModEnabled([string]$GamePath, [string]$Id, [bool]$Enabled) {
     $man = Get-PmpManifest
     $e = $man | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
     if (-not $e) { throw "Mod $Id is not in the manifest." }
+    $owners = Get-PmpFileOwners $man
     $count = 0
     foreach ($rel in @($e.Files)) {
         if (-not $rel -or -not $rel.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $o = $owners[$rel.ToLowerInvariant()]
+        if ($o.Owners.Count -gt 1 -and (Get-PmpEffectiveOwner $o.Owners $rel).Id -ne $Id) { continue }
         $on = Join-Path $GamePath $rel; $off = "$on.disabled"
         if ($Enabled -and (Test-Path -LiteralPath $off)) {
             if (Test-Path -LiteralPath $on) { Remove-Item -LiteralPath $on -Force }
@@ -833,6 +1039,239 @@ function Set-PmpModEnabled([string]$GamePath, [string]$Id, [bool]$Enabled) {
 
 function Get-PmpDllCount($Entry) {
     return @(@($Entry.Files) | Where-Object { $_ -and $_.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) }).Count
+}
+
+# ---------------------------------------------------------------- mod loaders
+
+function Get-PmpFileVersion([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $v = (Get-Item -LiteralPath $Path).VersionInfo
+        $s = if ($v.ProductVersion) { $v.ProductVersion } else { $v.FileVersion }
+        if ($s) { return ($s.Trim() -replace '\+[0-9a-f]{7,}$', '') }
+    } catch { }
+    return $null
+}
+
+# MelonLoader: version.dll proxy + MelonLoader\.  BepInEx 6: winhttp.dll (Doorstop) + BepInEx\core\.
+function Get-PmpLoaderInfo([string]$GamePath) {
+    $ml = [pscustomobject]@{ Name = 'MelonLoader'; Installed = $false; Version = $null }
+    $bx = [pscustomobject]@{ Name = 'BepInEx'; Installed = $false; Version = $null }
+    if ($GamePath -and (Test-Path -LiteralPath $GamePath)) {
+        $ml.Installed = (Test-Path -LiteralPath (Join-Path $GamePath 'MelonLoader')) -and (Test-Path -LiteralPath (Join-Path $GamePath 'version.dll'))
+        if ($ml.Installed) {
+            foreach ($p in @('MelonLoader\net6\MelonLoader.dll', 'MelonLoader\net35\MelonLoader.dll', 'MelonLoader\MelonLoader.dll')) {
+                $v = Get-PmpFileVersion (Join-Path $GamePath $p); if ($v) { $ml.Version = $v; break }
+            }
+        }
+        $bx.Installed = (Test-Path -LiteralPath (Join-Path $GamePath 'BepInEx\core')) -and (Test-Path -LiteralPath (Join-Path $GamePath 'winhttp.dll'))
+        if ($bx.Installed) {
+            foreach ($p in @('BepInEx\core\BepInEx.Core.dll', 'BepInEx\core\BepInEx.Unity.IL2CPP.dll', 'BepInEx\core\BepInEx.dll')) {
+                $v = Get-PmpFileVersion (Join-Path $GamePath $p); if ($v) { $bx.Version = $v; break }
+            }
+        }
+    }
+    return [pscustomobject]@{ MelonLoader = $ml; BepInEx = $bx }
+}
+
+function Get-PmpLoaderKind([string]$Text) {
+    if ($Text -match '(?i)melon') { return 'MelonLoader' }
+    if ($Text -match '(?i)bepinex') { return 'BepInEx' }
+    return $null
+}
+
+# ---------------------------------------------------------------- conflicts
+
+function New-PmpConflict([string]$Kind, [string]$Severity, [string]$Title, [string]$Detail, $Mods, $Files) {
+    [pscustomobject]@{ Kind = $Kind; Severity = $Severity; Title = $Title; Detail = $Detail; Mods = @($Mods); Files = @($Files) }
+}
+
+# Managed .dll files in the loader folders, by assembly name. Native DLLs are skipped.
+function Get-PmpAssemblies([string]$GamePath) {
+    $list = New-Object System.Collections.ArrayList
+    foreach ($d in @('Mods', 'Plugins', 'UserLibs', 'BepInEx\plugins', 'BepInEx\patchers')) {
+        $dir = Join-Path $GamePath $d
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($f in (Get-ChildItem -LiteralPath $dir -Recurse -Force -File -Filter '*.dll' -ErrorAction SilentlyContinue)) {
+            if ($f.Extension -ne '.dll') { continue }
+            try { $an = [Reflection.AssemblyName]::GetAssemblyName($f.FullName) } catch { continue }
+            [void]$list.Add([pscustomobject]@{ Name = $an.Name; Version = [string]$an.Version; Path = $f.FullName; Rel = (Get-PmpRelativePath $GamePath $f.FullName) })
+        }
+    }
+    return , $list
+}
+
+<#
+  Kinds:
+    Files     - several installed mods wrote the same file (only one copy can be on disk)
+    Duplicate - the same Nexus mod is installed more than once
+    Assembly  - two enabled .dll files contain the same assembly (the loader loads one, or both clash)
+    Loaders   - MelonLoader and BepInEx are both installed
+    Loader    - a mod's files are in a loader folder but that loader is not installed
+#>
+function Get-PmpConflicts([string]$GamePath) {
+    $out = New-Object System.Collections.ArrayList
+    $man = Get-PmpManifest
+    if ($GamePath -and (Test-Path -LiteralPath $GamePath)) { Update-PmpVersionStore $GamePath $man }
+    $owners = Get-PmpFileOwners $man
+
+    # shared files, one conflict per set of mods
+    $groups = [ordered]@{}
+    foreach ($k in ($owners.Keys | Sort-Object)) {
+        $o = $owners[$k]
+        if ($o.Owners.Count -lt 2) { continue }
+        $key = (@($o.Owners | ForEach-Object { $_.Id }) -join '|')
+        if (-not $groups.Contains($key)) { $groups[$key] = @{ Mods = $o.Owners; Files = (New-Object System.Collections.ArrayList) } }
+        [void]$groups[$key].Files.Add($o.Rel)
+    }
+    foreach ($g in $groups.Values) {
+        $names = @($g.Mods | ForEach-Object { "'$($_.Name)'" }) -join ' and '
+        $lines = foreach ($rel in $g.Files) { "  $rel   (in use: $((Get-PmpEffectiveOwner $g.Mods $rel).Name))" }
+        [void]$out.Add((New-PmpConflict 'Files' 'Warning' "$($g.Files.Count) file(s) installed by $names" (
+            "These mods install the same file(s); only one copy can be in the game folder:`r`n" + ($lines -join "`r`n") +
+            "`r`n`r`nPick the mod whose files should be used. The other copies are kept and can be switched back.") $g.Mods $g.Files))
+    }
+
+    # same Nexus mod installed twice
+    foreach ($grp in ($man | Where-Object { [int]$_.ModId -gt 0 } | Group-Object { [int]$_.ModId })) {
+        if ($grp.Count -lt 2) { continue }
+        $lines = foreach ($e in $grp.Group) { "  $($e.Name) v$($e.Version)  (installed $($e.InstalledAt))" }
+        [void]$out.Add((New-PmpConflict 'Duplicate' 'Warning' "Nexus mod #$($grp.Name) is installed $($grp.Count) times" (
+            "More than one copy of the same mod is installed:`r`n" + ($lines -join "`r`n") + "`r`n`r`nKeep one and uninstall the others.") $grp.Group @()))
+    }
+
+    if ($GamePath -and (Test-Path -LiteralPath $GamePath)) {
+        # duplicate assemblies on disk (also catches copies this app did not install)
+        foreach ($grp in ((Get-PmpAssemblies $GamePath) | Group-Object Name)) {
+            if ($grp.Count -lt 2) { continue }
+            $mods = New-Object System.Collections.ArrayList
+            $lines = foreach ($a in $grp.Group) {
+                $o = $owners[$a.Rel.ToLowerInvariant()]
+                $who = if ($o) { (Get-PmpEffectiveOwner $o.Owners $a.Rel).Name } else { 'not installed by this app' }
+                if ($o) { $w = Get-PmpEffectiveOwner $o.Owners $a.Rel; if (-not ($mods -contains $w)) { [void]$mods.Add($w) } }
+                "  $($a.Rel)   v$($a.Version)   ($who)"
+            }
+            [void]$out.Add((New-PmpConflict 'Assembly' 'Error' "Assembly '$($grp.Name)' is in $($grp.Count) DLLs" (
+                "The loader can only use one copy of an assembly; the others fail to load or clash:`r`n" + ($lines -join "`r`n") +
+                "`r`n`r`nKeep one copy and disable the others (they are renamed to .dll.disabled).") $mods @($grp.Group | ForEach-Object { $_.Rel })))
+        }
+
+        $loaders = Get-PmpLoaderInfo $GamePath
+        if ($loaders.MelonLoader.Installed -and $loaders.BepInEx.Installed) {
+            [void]$out.Add((New-PmpConflict 'Loaders' 'Error' 'MelonLoader and BepInEx are both installed' (
+                "Both loaders are in the game folder (MelonLoader: version.dll + MelonLoader\, BepInEx: winhttp.dll + BepInEx\).`r`n" +
+                "Mod authors for The Precinct say to use one loader only. Remove the one you do not use, and only install mod files built for the other.") @() @()))
+        }
+        $needs = @{ MelonLoader = (New-Object System.Collections.ArrayList); BepInEx = (New-Object System.Collections.ArrayList) }
+        foreach ($e in $man) {
+            if (-not $e.Enabled) { continue }
+            $dlls = @(@($e.Files) | Where-Object { $_ -and $_.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) })
+            if ($dlls | Where-Object { $_ -match '^(Mods|Plugins|UserLibs)\\' }) { [void]$needs.MelonLoader.Add($e) }
+            if ($dlls | Where-Object { $_ -match '^BepInEx\\(plugins|patchers)\\' }) { [void]$needs.BepInEx.Add($e) }
+        }
+        foreach ($l in @('MelonLoader', 'BepInEx')) {
+            if ($needs[$l].Count -and -not $loaders.$l.Installed) {
+                $names = @($needs[$l] | ForEach-Object { "  $($_.Name)" }) -join "`r`n"
+                [void]$out.Add((New-PmpConflict 'Loader' 'Error' "$l is not installed but $($needs[$l].Count) mod(s) need it" (
+                    "These mods put DLLs in $l folders, but $l is not in the game folder, so they will not load:`r`n$names`r`n`r`n" +
+                    "Install $l (links are in Settings), or reinstall the mods' files for the loader you use.") $needs[$l] @()))
+            }
+        }
+    }
+    return , $out
+}
+
+# Resolver for 'Files': use the given mod's copy of each shared file.
+function Set-PmpFileWinner([string]$GamePath, [string]$Id, [string[]]$Rels) {
+    $man = Get-PmpManifest
+    Update-PmpVersionStore $GamePath $man
+    $win = $man | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+    if (-not $win) { throw "Mod $Id is not in the manifest." }
+    $owners = Get-PmpFileOwners $man
+    $changed = 0; $missing = New-Object System.Collections.ArrayList
+    foreach ($rel in $Rels) {
+        $o = $owners[$rel.ToLowerInvariant()]
+        if (-not $o -or $o.Owners.Count -lt 2 -or -not ($o.Owners -contains $win)) { continue }
+        $src = Get-PmpVersionPath $win.Id $rel
+        if (-not (Test-Path -LiteralPath $src)) { [void]$missing.Add($rel); continue }
+        $eff = Get-PmpEffectiveOwner $o.Owners $rel
+        if ($eff.Id -ne $win.Id) {
+            $disk = Get-PmpDiskPath $GamePath $rel
+            if ($disk -and -not (Test-Path -LiteralPath (Get-PmpVersionPath $eff.Id $rel))) { [void](Save-PmpVersion $eff.Id $rel $disk) }
+            Set-PmpDiskFile $GamePath $rel $src ([bool]$win.Enabled)
+            $changed++
+        }
+        foreach ($x in $o.Owners) {
+            $p = @(@($x.Prefer) | Where-Object { $_ -and -not $_.Equals($rel, [StringComparison]::OrdinalIgnoreCase) })
+            if ($x.Id -eq $win.Id) { $p += $rel }
+            Set-PmpProp $x 'Prefer' $p
+        }
+    }
+    Save-PmpManifest $man
+    return [pscustomobject]@{ Changed = $changed; Missing = @($missing) }
+}
+
+# Resolver for 'Assembly': keep one DLL, disable the others (a mod installed by this app is disabled as a whole).
+function Disable-PmpDuplicateDlls([string]$GamePath, [string]$KeepRel, [string[]]$Rels) {
+    $done = New-Object System.Collections.ArrayList
+    foreach ($rel in $Rels) {
+        if ($rel -eq $KeepRel) { continue }
+        $man = Get-PmpManifest
+        $o = (Get-PmpFileOwners $man)[$rel.ToLowerInvariant()]
+        if ($o) {
+            $e = Get-PmpEffectiveOwner $o.Owners $rel
+            if ($e.Enabled) { [void](Set-PmpModEnabled $GamePath $e.Id $false); [void]$done.Add("disabled mod '$($e.Name)'") }
+        } else {
+            $full = Join-Path $GamePath $rel
+            if (Test-Path -LiteralPath $full) {
+                if (Test-Path -LiteralPath "$full.disabled") { Remove-Item -LiteralPath "$full.disabled" -Force }
+                Move-Item -LiteralPath $full -Destination "$full.disabled"
+                [void]$done.Add("renamed $rel to .disabled")
+            }
+        }
+    }
+    return , $done
+}
+
+# ---------------------------------------------------------------- requirements (from the mod page on Nexus)
+
+# Both the Nexus requirements and the off-site ones (external links) that the author listed on the mod page.
+function Get-NexusModRequirements([int]$ModId) {
+    $q = 'query ($modId: ID!, $gameId: ID!) { mod(modId: $modId, gameId: $gameId) { modId name modRequirements { nexusRequirements { nodes { modId modName url notes externalRequirement gameId } } } } }'
+    $d = Invoke-NexusGraphQL -Query $q -Variables @{ modId = "$ModId"; gameId = "$($script:PmpGameId)" }
+    $list = New-Object System.Collections.ArrayList
+    foreach ($r in @($d.mod.modRequirements.nexusRequirements.nodes)) {
+        if (-not $r) { continue }
+        $ext = [bool]$r.externalRequirement
+        $gid = 0; [void][int]::TryParse([string]$r.gameId, [ref]$gid)
+        $mid = 0; [void][int]::TryParse([string]$r.modId, [ref]$mid)
+        $url = [string]$r.url
+        if (-not $ext -and $mid -gt 0) {
+            $url = if ($gid -eq 0 -or $gid -eq $script:PmpGameId) { Get-NexusModPageUrl $mid } else { "https://www.nexusmods.com/mods/${mid}?game_id=$gid" }
+        }
+        [void]$list.Add([pscustomobject]@{
+            Name = [string]$r.modName; ModId = $(if ($ext) { 0 } else { $mid }); GameId = $gid; Url = $url
+            Notes = (ConvertTo-PmpPlainText ([string]$r.notes)); External = $ext; Source = $(if ($ext) { 'Off-site' } else { 'Nexus' })
+            Loader = (Get-PmpLoaderKind "$($r.modName) $url"); ForModId = $ModId; ForName = [string]$d.mod.name
+        })
+    }
+    return , $list
+}
+
+# State: Installed / Disabled / Missing / Unknown (off-site downloads this app cannot detect).
+function Get-PmpRequirementStatus($Req, $Manifest, $Loaders) {
+    if ($Req.Loader) {
+        $l = $Loaders.($Req.Loader)
+        if ($l.Installed) { return [pscustomobject]@{ State = 'Installed'; Text = 'Installed' + $(if ($l.Version) { " ($($l.Version))" } else { '' }) } }
+        return [pscustomobject]@{ State = 'Missing'; Text = 'Not installed' }
+    }
+    if (-not $Req.External -and $Req.ModId -gt 0 -and ($Req.GameId -eq 0 -or $Req.GameId -eq $script:PmpGameId)) {
+        $e = @($Manifest | Where-Object { [int]$_.ModId -eq $Req.ModId })
+        if (-not $e.Count) { return [pscustomobject]@{ State = 'Missing'; Text = 'Not installed' } }
+        if ($e | Where-Object { $_.Enabled -or (Get-PmpDllCount $_) -eq 0 }) { return [pscustomobject]@{ State = 'Installed'; Text = "Installed (v$($e[0].Version))" } }
+        return [pscustomobject]@{ State = 'Disabled'; Text = 'Installed but disabled' }
+    }
+    return [pscustomobject]@{ State = 'Unknown'; Text = 'Check yourself' }
 }
 
 function New-PmpStagingDir {

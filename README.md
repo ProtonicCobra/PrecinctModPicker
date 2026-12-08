@@ -1,9 +1,47 @@
 # Precinct Mod Picker
 
-A small Windows mod browser and installer for **The Precinct** (MelonLoader mods from Nexus Mods).
+*This started as a personal project: a quick tool to browse and install mods for my own copy of
+The Precinct. It grew enough features that it seemed worth sharing.*
+
+A small Windows mod browser and installer for **The Precinct** (MelonLoader and BepInEx mods from Nexus Mods).
 One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 
 ![Browse tab, dark mode](docs/screenshot-dark.png)
+
+## What's new
+
+### 1.1.0 (2026-12-08)
+
+- **Conflict checker and resolver** (*Installed > Check conflicts*). It finds:
+  - files that more than one mod installs;
+  - the same Nexus mod installed twice;
+  - duplicate DLL assemblies, including copies this app didn't install;
+  - MelonLoader and BepInEx installed together;
+  - mods whose loader is missing.
+
+  For shared files you pick whose copy to use, and the other copies are kept so you can switch back.
+  You can also uninstall the extra copies of a mod, or disable duplicate DLLs. The install preview shows
+  which installed mods a new file would overwrite, and you're told about conflicts right after an install.
+- **Requirements finder** (*Browse > Requirements...* and *Installed > Check requirements*). Shows
+  what a mod's Nexus page lists as requirements: other **Nexus mods** and **off-site** downloads
+  (such as the mod loader), each with the author's notes and a link. Nexus mods are checked against
+  what you've installed, and loaders against the game folder. *Find on Nexus tab* jumps straight to a
+  missing Nexus requirement so you can install it. Missing requirements are also pointed out after an install.
+- **Settings** (button at the top right): Nexus API key, `nxm://` handler (register / restore the previous
+  one), storage, mod loader status, and the app version.
+- **Portable mode** (in Settings): keeps settings, API key, backups and the mod list in a
+  `PrecinctModPicker-data` folder next to the exe instead of `%APPDATA%`.
+- **Mod loader links** in Settings to the official MelonLoader and BepInEx 6 pages. These are plain
+  hyperlinks: the app doesn't download or install loaders.
+- **BepInEx support**: new *BepInEx plugins* destination. DLLs default to it when the file is a BepInEx
+  build or BepInEx is your only loader, and a `plugins\` folder in an archive merges into
+  `BepInEx\plugins`. *Open loader log* opens whichever loader's log is newest.
+
+### 1.0.0 (2026-12-08)
+
+- First release: browse Nexus, free-account downloads through the `nxm://` handler, install preview with
+  per-item destinations, installed-mod tracking with backups, uninstall, enable/disable, install from
+  file, Steam game-folder detection, dark mode, single-exe build.
 
 ## Features
 
@@ -12,19 +50,26 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 - **Download with a free account**: *Install* opens the file's Nexus page, you click *Slow download*
   (Mod Manager Download), and the `nxm://` link comes back to the app. Premium accounts download directly.
 - **Install preview**: archives are extracted (zip built in; 7z/rar through 7-Zip if installed) and each
-  top-level item gets a destination you can change: `Mods`, `UserData`, `UserLibs`, `Plugins`, the game
-  folder, or Skip. Sensible defaults: `.dll` goes to `Mods`, folders named `Mods`/`UserData`/`UserLibs`/`Plugins`
-  merge into the game folder, and readmes are skipped.
+  top-level item gets a destination you can change: `Mods`, `UserData`, `UserLibs`, `Plugins`,
+  `BepInEx\plugins`, the game folder, or Skip. The defaults are:
+  - `.dll` files go to `Mods`, or to `BepInEx\plugins` for BepInEx builds;
+  - folders named `Mods`/`UserData`/`UserLibs`/`Plugins`/`BepInEx` merge into the game folder;
+  - readmes are skipped.
+
+  A column shows which installed mods each item would overwrite.
 - **Installed tab**: every installed file is tracked per mod and anything overwritten is backed up.
-  *Uninstall* restores the backups. *Enable/Disable* renames `.dll` to `.dll.disabled` and back.
-  *Install from file...* handles manual downloads.
+  - *Uninstall* restores the backups.
+  - *Enable/Disable* renames `.dll` to `.dll.disabled` and back.
+  - *Install from file...* handles manual downloads.
+  - *Check conflicts* and *Check requirements* run the checks described above.
 - **Game folder** is found automatically in your Steam libraries, or use *Browse...* to pick `Precinct.exe`.
 - **Dark mode** toggle (the first launch follows your Windows app theme).
 
 ## Requirements
 
 - Windows 10 or 11 (uses the built-in .NET Framework 4 and Windows PowerShell 5.1)
-- The Precinct with [MelonLoader](https://github.com/LavaGang/MelonLoader) installed
+- The Precinct with a mod loader: [MelonLoader](https://github.com/LavaGang/MelonLoader/releases) or
+  [BepInEx 6 (bleeding edge, Unity IL2CPP x64)](https://builds.bepinex.dev/projects/bepinex_be). Use one, not both.
 - A Nexus Mods account and your **personal API key** (Nexus > Settings > API Keys)
 - Optional: [7-Zip](https://www.7-zip.org/) for `.7z` / `.rar` archives
 
@@ -33,8 +78,8 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 1. Download **`PrecinctModPicker.exe`** from the [latest release](../../releases/latest) and put it anywhere.
    That one file is the whole app. You don't need the source code to use it.
 2. Run it. It finds the game in your Steam libraries, or asks you to browse for `Precinct.exe`.
-3. Click **Nexus API key...** and paste your key. It's checked with Nexus and stored encrypted
-   with Windows DPAPI, so only your Windows account can read it.
+3. Open **Settings** (top right), click **Set API key...** and paste your key. It's checked with Nexus and
+   stored encrypted with Windows DPAPI, so only your Windows account can read it.
 4. Pick a mod and a file, then click **Install selected file**. The first time, the app asks before
    registering itself as the `nxm://` link handler for your Windows account.
 
@@ -42,12 +87,12 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 
 Free accounts can only download through a mod-manager link, so the app registers itself under
 `HKCU\Software\Classes\nxm`. It **saves the previous handler** (Vortex, another manager) and forwards
-links for other games to it. The *nxm:// handler* button shows the current state and restores the
-previous handler. If you move the exe, the registration follows it on the next launch.
+links for other games to it. *Settings* shows the current state and can restore the previous handler.
+If you move the exe, the registration follows it on the next launch.
 
 ## Where things are stored
 
-`%APPDATA%\PrecinctModPicker\`
+`%APPDATA%\PrecinctModPicker\`, or `PrecinctModPicker-data\` next to the exe in portable mode.
 
 | File / folder    | What it is                                                     |
 |------------------|----------------------------------------------------------------|
@@ -55,10 +100,15 @@ previous handler. If you move the exe, the registration follows it on the next l
 | `apikey.dat`     | Your API key, DPAPI-encrypted (CurrentUser)                    |
 | `installed.json` | Manifest: every file each mod installed                        |
 | `backups\`       | Game files that a mod overwrote, restored on uninstall         |
+| `versions\`      | Each mod's copy of files that several mods share (conflict resolver) |
 | `downloads\`     | Downloaded archives                                            |
 
-To remove the app: restore the nxm handler with its button, uninstall your mods if you like,
-then delete the exe and that folder.
+Turning portable mode on or off copies everything except `downloads\` and restarts the app. Turning it
+off renames the portable folder instead of deleting it. The DPAPI-encrypted key only opens for the same
+Windows account, so on another PC you'll be asked for it again.
+
+To remove the app: restore the nxm handler in Settings, uninstall your mods if you like,
+then delete the exe and the data folder.
 
 ## Building from source
 
@@ -77,7 +127,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File src\ModPicker.ps1
 
 | Path                     | Contents                                                       |
 |--------------------------|----------------------------------------------------------------|
-| `src\ModPicker.Core.ps1` | Nexus API, nxm handler, DPAPI, extract/install/uninstall (no UI) |
+| `src\ModPicker.Core.ps1` | Nexus API, nxm handler, DPAPI, install/uninstall, conflicts, requirements, portable mode (no UI) |
 | `src\ModPicker.ps1`      | WinForms UI                                                    |
 | `src\PmpNative.cs`       | Dark title bar, dark scrollbars, themed list drawing           |
 | `src\Launcher.cs`        | The exe: hosts the embedded scripts in-process                 |
@@ -114,4 +164,5 @@ powershell -ExecutionPolicy Bypass -File tests\Test-Gui.ps1 [-Exe dist\PrecinctM
 
 - The exe is unsigned, so Windows SmartScreen may warn on first run. Some antivirus tools flag
   apps that host PowerShell. The full source is here, and you can build it yourself.
-- This project is not affiliated with Nexus Mods or the developers or publishers of The Precinct.
+- This project is not affiliated with Nexus Mods, MelonLoader, BepInEx, or the developers or
+  publishers of The Precinct.

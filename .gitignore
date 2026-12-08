@@ -8,3 +8,7 @@ dist/
 .vscode/
 Thumbs.db
 desktop.ini
+
+# portable-mode data (created next to the exe / repo when portable mode is on)
+PrecinctModPicker-data/
+PrecinctModPicker-data.off-*/

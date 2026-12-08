@@ -97,6 +97,89 @@ Check "uninstall B restores ORIGINAL" ((Get-Content "$game\Mods\Shared.dll") -eq
 Check "manifest empty, backups cleaned" ((Get-PmpManifest).Count -eq 0 -and @(Get-ChildItem "$env:PMP_DATADIR\backups").Count -eq 0)
 Check "game folder back to start" (@(Get-ChildItem $game -Recurse -File).Count -eq 1)
 
+# --- conflicts + resolver (1.1.0)
+function New-TestMod([string]$Name, [string]$Shared, [int]$ModId = 0) {
+    $d = New-PmpStagingDir; Set-Content "$d\Shared.dll" $Shared; Set-Content "$d\$Name.dll" $Name
+    return (Install-PmpMod $game (Get-PmpInstallPlan $d) @{ Name = $Name; Version = '1'; ModId = $ModId; FileId = 0; FileName = "$Name.zip" })
+}
+$x = New-TestMod 'ModX' 'X'; $y = New-TestMod 'ModY' 'Y'
+$fc = @((Get-PmpConflicts $game) | Where-Object Kind -eq 'Files')
+Check "file conflict found" ($fc.Count -eq 1 -and $fc[0].Files -contains 'Mods\Shared.dll' -and $fc[0].Mods.Count -eq 2)
+Check "both copies kept in versions" ((Get-Content (Get-PmpVersionPath $x.Id 'Mods\Shared.dll')) -eq 'X' -and (Get-Content (Get-PmpVersionPath $y.Id 'Mods\Shared.dll')) -eq 'Y')
+$r = Set-PmpFileWinner $game $x.Id @('Mods\Shared.dll')
+Check "resolver puts X's copy back" ((Get-Content "$game\Mods\Shared.dll") -eq 'X' -and $r.Changed -eq 1)
+Check "conflict text shows X in use" (((Get-PmpConflicts $game) | Where-Object Kind -eq 'Files').Detail -like '*in use: ModX*')
+$n = Set-PmpModEnabled $game $y.Id $false
+Check "disable Y leaves X's shared dll alone" ($n -eq 1 -and (Test-Path "$game\Mods\Shared.dll") -and -not (Test-Path "$game\Mods\ModY.dll"))
+[void](Set-PmpModEnabled $game $y.Id $true)
+$u = Uninstall-PmpMod $game $x.Id
+Check "uninstall winner X brings Y's copy back" ((Get-Content "$game\Mods\Shared.dll") -eq 'Y' -and $u.Restored -eq 1)
+$u = Uninstall-PmpMod $game $y.Id
+Check "uninstall Y restores ORIGINAL" ((Get-Content "$game\Mods\Shared.dll") -eq 'ORIGINAL')
+Check "versions + backups cleaned" (@(Get-ChildItem "$env:PMP_DATADIR\versions" -ErrorAction SilentlyContinue).Count -eq 0 -and @(Get-ChildItem "$env:PMP_DATADIR\backups").Count -eq 0)
+
+# 1.0.0 installs had no versions folder: the checker rebuilds it from the disk + backups
+$x = New-TestMod 'ModX' 'X' 5; $y = New-TestMod 'ModY' 'Y' 5
+Remove-Item -Recurse -Force "$env:PMP_DATADIR\versions"
+$all = Get-PmpConflicts $game
+Check "duplicate Nexus mod found" (@($all | Where-Object Kind -eq 'Duplicate').Count -eq 1)
+Check "versions rebuilt for old installs" ((Get-Content (Get-PmpVersionPath $x.Id 'Mods\Shared.dll')) -eq 'X')
+[void](Set-PmpFileWinner $game $x.Id @('Mods\Shared.dll'))
+Check "rebuilt copy can be chosen" ((Get-Content "$game\Mods\Shared.dll") -eq 'X')
+Check "MelonLoader missing reported" (@($all | Where-Object { $_.Kind -eq 'Loader' -and $_.Title -like 'MelonLoader*' }).Count -eq 1)
+[void](Uninstall-PmpMod $game $y.Id); [void](Uninstall-PmpMod $game $x.Id)
+Check "back to ORIGINAL after both" ((Get-Content "$game\Mods\Shared.dll") -eq 'ORIGINAL' -and (Get-PmpManifest).Count -eq 0)
+
+# duplicate managed assemblies (one installed by the app, one dropped in by hand)
+$asm = Join-Path $root 'asm'; New-Item -ItemType Directory -Force $asm | Out-Null
+Add-Type -TypeDefinition 'public class PmpDupTest { }' -OutputAssembly "$asm\DupLib.dll"
+$st = New-PmpStagingDir; Copy-Item "$asm\DupLib.dll" $st
+$dm = Install-PmpMod $game (Get-PmpInstallPlan $st) @{ Name = 'Dup Mod'; Version = '1'; ModId = 0; FileId = 0; FileName = 'x' }
+New-Item -ItemType Directory -Force "$game\UserLibs" | Out-Null; Copy-Item "$asm\DupLib.dll" "$game\UserLibs\DupLib-copy.dll"
+$ac = @((Get-PmpConflicts $game) | Where-Object Kind -eq 'Assembly')
+Check "duplicate assembly found" ($ac.Count -eq 1 -and $ac[0].Files.Count -eq 2)
+$done = Disable-PmpDuplicateDlls $game 'Mods\DupLib.dll' $ac[0].Files
+Check "loose duplicate disabled" ((Test-Path "$game\UserLibs\DupLib-copy.dll.disabled") -and (Test-Path "$game\Mods\DupLib.dll") -and $done.Count -eq 1)
+Remove-Item "$game\UserLibs" -Recurse -Force; [void](Uninstall-PmpMod $game $dm.Id)
+
+# both loaders
+Set-Content "$game\version.dll" 'x'; New-Item -ItemType Directory -Force "$game\BepInEx\core" | Out-Null; Set-Content "$game\winhttp.dll" 'x'
+$li = Get-PmpLoaderInfo $game
+Check "loader detection" ($li.MelonLoader.Installed -and $li.BepInEx.Installed)
+Check "both loaders reported" (@((Get-PmpConflicts $game) | Where-Object Kind -eq 'Loaders').Count -eq 1)
+
+# BepInEx-style archive: a plugins\ folder is merged into BepInEx\plugins
+$bsrc = Join-Path $root 'bsrc'; New-Item -ItemType Directory -Force "$bsrc\plugins" | Out-Null; Set-Content "$bsrc\plugins\Lights.dll" 'L'; Set-Content "$bsrc\Loose.dll" 'L2'
+$bplan = Get-PmpInstallPlan $bsrc 'BepInEx'
+Check "BepInEx defaults" ((($bplan | Where-Object Name -eq 'plugins').Destination -eq 'BepInEx plugins') -and (($bplan | Where-Object Name -eq 'Loose.dll').Destination -eq 'BepInEx plugins'))
+$be = Install-PmpMod $game $bplan @{ Name = 'Lights'; Version = '1'; ModId = 0; FileId = 0; FileName = 'x' }
+Check "BepInEx install paths" ((Test-Path "$game\BepInEx\plugins\Lights.dll") -and (Test-Path "$game\BepInEx\plugins\Loose.dll"))
+Check "plan overlap detection" ((Get-PmpPlanItemOverlaps $game ($bplan | Where-Object Name -eq 'Loose.dll') (Get-PmpManifest)) -contains 'Lights')
+[void](Uninstall-PmpMod $game $be.Id)
+Check "preferred loader from file name" ((Get-PmpPreferredLoader $game 'Cool Mod - BepInEx') -eq 'BepInEx' -and (Get-PmpPreferredLoader $game 'Cool - MelonLoader') -eq 'MelonLoader')
+Remove-Item "$game\BepInEx", "$game\winhttp.dll", "$game\version.dll" -Recurse -Force
+
+# --- requirements from Nexus (mod 100 lists a Nexus mod and an off-site BepInEx link)
+$req = Get-NexusModRequirements 100
+"   requirements of 100: " + (($req | ForEach-Object { "$($_.Name) [$($_.Source)]" }) -join '; ')
+Check "nexus requirement" (@($req | Where-Object { $_.Source -eq 'Nexus' -and $_.ModId -gt 0 -and $_.Url -like 'https://www.nexusmods.com/theprecinct/mods/*' }).Count -ge 1)
+Check "off-site requirement with url" (@($req | Where-Object { $_.Source -eq 'Off-site' -and $_.Url -like 'http*' -and $_.Loader -eq 'BepInEx' }).Count -ge 1)
+$st = Get-PmpRequirementStatus ($req | Where-Object Source -eq 'Nexus' | Select-Object -First 1) (Get-PmpManifest) (Get-PmpLoaderInfo $game)
+Check "missing nexus requirement" ($st.State -eq 'Missing')
+
+# --- portable mode (temp folders instead of the real %APPDATA% / exe folder)
+$saved = @($script:PmpAppDir, $script:PmpPortableDir, $script:PmpRoamingDir, $script:PmpDataOverride)
+$script:PmpAppDir = Join-Path $root 'app'; $script:PmpPortableDir = Join-Path $script:PmpAppDir 'PrecinctModPicker-data'
+$script:PmpRoamingDir = Join-Path $root 'roaming'; $script:PmpDataOverride = $false
+New-Item -ItemType Directory -Force "$($script:PmpRoamingDir)\backups\abc", "$($script:PmpRoamingDir)\downloads", $script:PmpAppDir | Out-Null
+Set-Content "$($script:PmpRoamingDir)\config.json" '{"Theme":"Dark"}'; Set-Content "$($script:PmpRoamingDir)\backups\abc\f.dll" 'b'; Set-Content "$($script:PmpRoamingDir)\downloads\big.zip" 'z'
+$pe = Enable-PmpPortableMode
+Check "portable: data copied next to the app" ($pe.Files -eq 2 -and (Test-Path "$($script:PmpPortableDir)\backups\abc\f.dll") -and -not (Test-Path "$($script:PmpPortableDir)\downloads\big.zip"))
+Set-Content "$($script:PmpPortableDir)\config.json" '{"Theme":"Light"}'
+$pd = Disable-PmpPortableMode
+Check "portable off: data copied back, folder renamed" (((Get-Content "$($script:PmpRoamingDir)\config.json") -like '*Light*') -and -not (Test-Path $script:PmpPortableDir) -and (Test-Path $pd.OldFolder))
+$script:PmpAppDir, $script:PmpPortableDir, $script:PmpRoamingDir, $script:PmpDataOverride = $saved
+
 # --- 7z via 7-Zip
 $sz = Find-Pmp7Zip
 "   7-Zip: $sz"

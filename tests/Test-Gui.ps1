@@ -29,6 +29,9 @@ $plan = Get-PmpInstallPlan (Get-PmpContentRoot $st)
 $st2 = New-PmpStagingDir; Set-Content "$st2\Trainer.dll" 'x'
 $e2 = Install-PmpMod $game (Get-PmpInstallPlan $st2) @{ Name = 'Manual Trainer'; Version = ''; ModId = 0; FileId = 0; FileName = 'Trainer.dll' }
 [void](Set-PmpModEnabled $game $e2.Id $false)
+# a second mod that overwrites CoolMod.dll, so the conflict resolver has something to show
+$st3 = New-PmpStagingDir; Set-Content "$st3\CoolMod.dll" 'patched'
+[void](Install-PmpMod $game (Get-PmpInstallPlan $st3) @{ Name = 'Cool Mod Patch'; Version = '1.1'; ModId = 56; FileId = 2; FileName = 'patch.zip' })
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $code = Invoke-App @('-GamePath', $game, '-ScreenshotDir', $OutDir, '-PreviewArchive', $zip)
