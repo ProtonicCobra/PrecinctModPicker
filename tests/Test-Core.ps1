@@ -2,6 +2,10 @@ param([string]$ModPickerDir = (Join-Path $PSScriptRoot "..\src"), [string]$Exe)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:TEMP ('pmp-test-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
 $env:PMP_DATADIR = Join-Path $root 'data'
+# Nexus answers are shared between test runs (same freshness rules as the app), so running the tests
+# again soon after sends no requests at all. PMP_TEST_FRESH=1 starts with an empty cache.
+$sharedCache = Join-Path $env:TEMP 'pmp-test-cache'
+if ($env:PMP_TEST_FRESH -ne '1' -and (Test-Path $sharedCache)) { New-Item -ItemType Directory -Force "$env:PMP_DATADIR\cache" | Out-Null; Copy-Item "$sharedCache\*" "$env:PMP_DATADIR\cache" -Force }
 . (Join-Path $ModPickerDir 'ModPicker.Core.ps1')
 $fail = 0
 function Check($name, $cond) { if ($cond) { "PASS  $name" } else { "FAIL  $name"; $script:fail++ } }
@@ -189,6 +193,85 @@ $pd = Disable-PmpPortableMode
 Check "portable off: data copied back, folder renamed" (((Get-Content "$($script:PmpRoamingDir)\config.json") -like '*Light*') -and -not (Test-Path $script:PmpPortableDir) -and (Test-Path $pd.OldFolder))
 $script:PmpAppDir, $script:PmpPortableDir, $script:PmpRoamingDir, $script:PmpDataOverride = $saved
 
+# --- rate limits: caching, batching and the guard (simulated - Nexus is never pushed near a limit)
+$rs = Get-PmpRateState
+$before = [int]$rs.HourCount
+$m2 = Get-NexusMods $null
+Check "mod list served from cache (no new requests)" ($m2.Mods.Count -gt 20 -and [int]$rs.HourCount -eq $before)
+[void](Get-NexusRequirementNodes @(100, 103, 12, 73))
+$afterBatch = [int]$rs.HourCount
+[void](Get-NexusRequirementNodes @(100, 103, 12, 73))
+Check "requirements: 4 mods in <= 1 request, then cached" (($afterBatch - $before) -le 1 -and [int]$rs.HourCount -eq $afterBatch)
+"   $(Get-PmpRateSummary)"
+# own cap reached: refused without contacting Nexus
+$savedCap = $script:PmpRateCaps.Hour; $capAt = [int]$rs.HourCount; $script:PmpRateCaps.Hour = $capAt
+$threw = $false; try { [void](Invoke-NexusGraphQL -Query '{ mod(modId: "12", gameId: "7731") { name } }') } catch { $threw = [bool]$_.Exception.Data['RateLimited'] }
+Check "own hourly cap refuses the request (nothing sent)" ($threw -and [int]$rs.HourCount -eq $capAt)
+$script:PmpRateCaps.Hour = $savedCap
+# Nexus reports the allowance nearly used: normal requests stop, a download link still goes through the guard
+$rs.DailyRemaining = 5; $rs.HourlyRemaining = 5; $rs.ReportDayKey = $rs.DayKey; $rs.ReportHourKey = $rs.HourKey
+$threw = $false; try { Assert-PmpRateBudget } catch { $threw = [bool]$_.Exception.Data['RateLimited'] }
+$ess = $true; try { Assert-PmpRateBudget -Essential } catch { $ess = $false }
+Check "low Nexus allowance: browsing stops, downloads allowed" ($threw -and $ess)
+$rs.DailyRemaining = $null; $rs.HourlyRemaining = $null
+# a 429 from Nexus: blocked until Retry-After, saved data used meanwhile
+Update-PmpRateFromResponse @{ 'Retry-After' = '600'; 'X-RL-Hourly-Remaining' = '0'; 'X-RL-Daily-Remaining' = '0' } 429
+$threw = $false; try { Assert-PmpRateBudget } catch { $threw = $_.Exception.Message -like '*will not contact Nexus again until*' }
+Check "429 blocks further requests" ($threw -and [int64]$rs.BlockedUntil -gt (Get-PmpUnixNow) + 500)
+$m3 = Get-NexusMods $null -Refresh
+Check "while blocked, the saved mod list is shown" ($m3.Mods.Count -gt 20 -and $m3.Warning -like '*last saved list*')
+$threw = $false; try { [void](Get-NexusModInfo 99999 $null) } catch { $threw = $true }
+Check "rate state saved to disk" ((Get-Content -Raw (Join-Path $env:PMP_DATADIR 'ratelimit.json')) -match 'BlockedUntil')
+$rs.BlockedUntil = 0; $rs.Consecutive429 = 0; $rs.DailyRemaining = $null; $rs.HourlyRemaining = $null; Save-PmpRateState
+
+# Cloudflare 429 (error 1015, retry_after in the JSON body): readable message, wait doubles 30/60/120..., stops after 5
+$cfBody = '{"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1015/","title":"Error 1015: You are being rate limited","status":429,"detail":"You are being rate-limited by the website owner.","error_code":1015,"error_name":"rate_limited","cloudflare_error":true,"retry_after":30}'
+$ei = Get-PmpErrorInfo $cfBody
+Check "Cloudflare body: retry_after and title read" ($ei.RetryAfter -eq 30 -and $ei.Cloudflare -and $ei.Message -eq 'Error 1015: You are being rate limited')
+$ei2 = Get-PmpErrorInfo ('<html><head><title>502 Bad Gateway</title></head><body>' + ('x' * 5000) + '</body></html>')
+Check "HTML error page summarised" ($ei2.Message -eq '502 Bad Gateway')
+$waits = @()
+foreach ($i in 1..5) {
+    Update-PmpRateFromResponse @{} 429 -RetryAfterSeconds 30 -Cloudflare
+    $waits += [int64]$rs.BlockedUntil - (Get-PmpUnixNow)
+}
+$nextHourUnix = ([DateTimeOffset]([DateTime]::UtcNow.Date.AddHours([DateTime]::UtcNow.Hour + 1))).ToUnixTimeSeconds()
+"   waits after each 429: $($waits -join ', ') s"
+Check "429 backoff doubles (30, 60, 120, 240)" ([Math]::Abs($waits[0] - 30) -le 2 -and [Math]::Abs($waits[1] - 60) -le 2 -and [Math]::Abs($waits[2] - 120) -le 2 -and [Math]::Abs($waits[3] - 240) -le 2)
+Check "5 limits in a row: waits until the next hour at least" ([int64]$rs.BlockedUntil -ge $nextHourUnix -and $waits[4] -ge 478)
+$threw = ''; try { Assert-PmpRateBudget } catch { $threw = $_.Exception.Message }
+Check "blocked message is plain English" ($threw -like '*Cloudflare*internet connection*will not contact Nexus again until*doubles*')
+Update-PmpRateFromResponse @{} 200
+Check "a good answer resets the backoff" ([int]$rs.Consecutive429 -eq 0)
+$rs.BlockedUntil = 0; $rs.BlockReason = ''; Save-PmpRateState
+
+# a real HTTP 429 with that body (local fake server standing in for api.nexusmods.com): no raw JSON in the error
+$tcp = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0); $tcp.Start(); $port = $tcp.LocalEndpoint.Port
+$srv = [PowerShell]::Create().AddScript({
+    param($l, $body)
+    $c = $l.AcceptTcpClient(); $st = $c.GetStream()
+    $buf = New-Object byte[] 8192; [void]$st.Read($buf, 0, $buf.Length)
+    $b = [Text.Encoding]::UTF8.GetBytes($body)
+    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 429 Too Many Requests`r`nContent-Type: application/json`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
+    $st.Write($h, 0, $h.Length); $st.Write($b, 0, $b.Length); $st.Flush(); Start-Sleep -Milliseconds 200; $c.Close()
+}).AddArgument($tcp).AddArgument($cfBody)
+$job = $srv.BeginInvoke()
+$savedHost = $script:PmpApiHost; $script:PmpApiHost = '127.0.0.1'
+$err = $null; try { [void](Invoke-PmpHttp -Uri "http://127.0.0.1:$port/v2/graphql") } catch { $err = $_.Exception }
+$script:PmpApiHost = $savedHost
+$tcp.Stop()   # unblocks the fake server if no request reached it
+[void]$job.AsyncWaitHandle.WaitOne(5000); $srv.Dispose()
+"   429 message: $($err.Message)"
+Check "HTTP 429 -> rate-limit error, retry_after honoured, no raw JSON" ($err -and $err.Data['RateLimited'] -and $err.Message -notmatch '[{}]' -and [Math]::Abs(([int64]$rs.BlockedUntil - (Get-PmpUnixNow)) - 30) -le 3)
+$rs.BlockedUntil = 0; $rs.Consecutive429 = 0; $rs.BlockReason = ''; Save-PmpRateState
+
+# bursts: no more than PerMinute requests in 60 seconds
+$nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+foreach ($i in 1..$script:PmpRateCaps.PerMinute) { $script:PmpRecentMs.Add($nowMs) }
+$threw = $false; try { Assert-PmpRateBudget } catch { $threw = $_.Exception.Data['RateLimited'] -and $_.Exception.Message -like '*last minute*' }
+Check "per-minute burst cap" $threw
+$script:PmpRecentMs.Clear()
+
 # --- Play button: Steam app id from the library manifest (the game is not started here)
 $lib = Join-Path $root 'SteamLib\steamapps'; New-Item -ItemType Directory -Force "$lib\common\The Precinct" | Out-Null
 Set-Content "$lib\appmanifest_490110.acf" "`"AppState`"`n{`n`t`"appid`"`t`t`"490110`"`n`t`"name`"`t`t`"The Precinct`"`n`t`"installdir`"`t`t`"The Precinct`"`n}"
@@ -212,6 +295,7 @@ $threw = $false; try { Expand-PmpArchive $evil (New-PmpStagingDir) } catch { $th
 Check "zip-slip rejected" ($threw -and -not (Test-Path (Join-Path $env:PMP_DATADIR 'escaped.txt')))
 
 Clear-PmpStaging
+if (Test-Path "$env:PMP_DATADIR\cache") { New-Item -ItemType Directory -Force $sharedCache | Out-Null; Copy-Item "$env:PMP_DATADIR\cache\*" $sharedCache -Force }
 Remove-Item -Recurse -Force $root
 "`n$fail failure(s)"
 if ($fail) { exit 1 }

@@ -109,6 +109,14 @@ function Set-Status([string]$Text) {
 
 function Show-Error($Err) {
     $msg = if ($Err -is [Management.Automation.ErrorRecord]) { $Err.Exception.Message } else { [string]$Err }
+    $limited = ($Err -is [Management.Automation.ErrorRecord]) -and $Err.Exception.Data['RateLimited']
+    if ($limited) {
+        # a pause, not a failure: say so once in the status bar, and only pop up when nothing could be shown
+        Set-Status "Paused: $msg"
+        $key = $msg -replace '\d', ''
+        if ($script:LastRateNotice -ne $key) { $script:LastRateNotice = $key; [void](Show-Msg $msg 'Warning') }
+        return
+    }
     Set-Status "Error: $msg"
     [void](Show-Msg $msg 'Error')
 }
@@ -180,7 +188,7 @@ function Show-ApiKeyDialog {
         try {
             $u = Test-NexusApiKey $k
             Set-PmpApiKey $k
-            $script:Config.UserName = $u.Name; $script:Config.IsPremium = $u.IsPremium
+            $script:Config.UserName = $u.Name; $script:Config.IsPremium = $u.IsPremium; $script:Config.KeyCheckedAt = Get-PmpUnixNow
             Save-PmpConfig $script:Config
             $script:KeyBox.Text = ''
             $script:KeyDialog.DialogResult = 'OK'
@@ -422,9 +430,15 @@ $script:ModColumns = @('Name', 'Author', 'Version', 'Endorsements', 'Downloads',
 # Loader filter: combo text -> Test-PmpLoaderFilter key
 $script:LoaderFilters = [ordered]@{ 'All mods' = 'All'; 'MelonLoader' = 'MelonLoader'; 'BepInEx' = 'BepInEx'; 'Both loaders' = 'Both'; 'No loader listed' = 'None' }
 
-function Import-ModList {
+# Force = the Refresh button: reload from Nexus now, but at most once a minute (otherwise the 15-minute cache is used).
+function Import-ModList([switch]$Force) {
+    if ($Force -and $script:LastForcedRefresh -and ((Get-Date) - $script:LastForcedRefresh).TotalSeconds -lt 60) {
+        Set-Status 'The list was reloaded less than a minute ago; showing the saved copy to go easy on the Nexus API.'
+        $Force = $false
+    }
+    if ($Force) { $script:LastForcedRefresh = Get-Date }
     Invoke-Busy 'Loading The Precinct mods from Nexus...' {
-        $r = Get-NexusMods (Get-PmpApiKey)
+        $r = Get-NexusMods (Get-PmpApiKey) -Refresh:$Force
         $script:AllMods = $r.Mods
         $script:FilesCache = @{}
         Update-ModList
@@ -848,6 +862,7 @@ function Update-SettingsView {
     $s.Portable.Checked = $script:PmpIsPortable
     $script:SetLoading = $false
     $s.Portable.Enabled = -not $script:PmpDataOverride
+    $s.Rate.Text = Get-PmpRateSummary
     $s.DataDir.Text = "Data folder: $($script:PmpDataDir)" + $(if ($script:PmpDataOverride) { '   (set by PMP_DATADIR)' } else { '' })
     $l = Get-PmpLoaderInfo $script:Config.GamePath
     foreach ($n in @('MelonLoader', 'BepInEx')) {
@@ -918,6 +933,12 @@ function Show-SettingsDialog {
     foreach ($lk in $script:PmpLoaderLinks | Where-Object { $_.Loader -eq 'MelonLoader' }) { $items += New-Link $lk.Text $lk.Url }
     $items += $s.BepInEx
     foreach ($lk in $script:PmpLoaderLinks | Where-Object { $_.Loader -eq 'BepInEx' }) { $items += New-Link $lk.Text $lk.Url }
+    $items += New-Header 'Nexus API usage'
+    $s.Rate = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(580, 0)); Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
+    $items += $s.Rate
+    $items += New-Note ('Nexus allows 20,000 requests a day per account, then 500 an hour. To stay far below that, lists are saved and reused ' +
+        '(mods 15 minutes, files 30 minutes, requirements 1 hour), Refresh works at most once a minute, the API key is checked once a day, ' +
+        'and requirement checks ask about 20 mods per request. If Nexus ever says to slow down, the app waits until it may ask again and shows saved data meanwhile.')
     $items += New-Header 'About'
     $items += New-Ctl Label @{ AutoSize = $true; Text = "Precinct Mod Picker $($script:PmpAppVersion)"; Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
     $items += New-Note 'Not affiliated with Nexus Mods, MelonLoader, BepInEx or the developers of The Precinct.'
@@ -1067,13 +1088,17 @@ function Show-ConflictsDialog([string]$FocusId) {
 $script:ReqCache = @{}
 
 function Get-CachedRequirements([int]$ModId) {
-    if (-not $script:ReqCache.ContainsKey($ModId)) { $script:ReqCache[$ModId] = Get-NexusModRequirements $ModId }
+    if (-not $script:ReqCache.ContainsKey($ModId)) { $script:ReqCache[$ModId] = Get-NexusModRequirements $ModId -Refresh:$script:ReqRefresh }
     return , $script:ReqCache[$ModId]
 }
 
 # Mods: objects with ModId and Name.  Returns the rows (requirement + status) it found.
 function Get-RequirementRows($Mods) {
     $rows = New-Object System.Collections.ArrayList
+    # one request per 20 mods (and none while the 1-hour cache is fresh) instead of one per mod
+    $ids = @($Mods | ForEach-Object { [int]$_.ModId } | Where-Object { $_ -gt 0 -and -not $script:ReqCache.ContainsKey($_) })
+    if ($ids.Count) { [void](Get-NexusRequirementNodes $ids -Refresh:$script:ReqRefresh) }
+    $script:ReqRefresh = $false
     $man = Get-PmpManifest
     $loaders = Get-PmpLoaderInfo $script:Config.GamePath
     foreach ($m in $Mods) {
@@ -1162,7 +1187,7 @@ function Show-RequirementsDialog($Mods, [string]$Title = 'Requirements') {
     $lv.Add_DoubleClick({ $r = $script:Rq.Current; if ($r -and $r.Req.Url) { Start-Process $r.Req.Url } })
     $open.Add_Click({ $r = $script:Rq.Current; if ($r -and $r.Req.Url) { Start-Process $r.Req.Url } })
     $find.Add_Click({ $r = $script:Rq.Current; if ($r) { $id = $r.Req.ModId; $script:Rq.Dialog.Close(); Select-BrowseMod $id } })
-    $recheck.Add_Click({ $script:ReqCache = @{}; Update-RequirementList })
+    $recheck.Add_Click({ $script:ReqCache = @{}; $script:ReqRefresh = $true; Update-RequirementList })
     Set-WindowTheme $dlg
     Update-RequirementList
     [void](Show-DialogOrShot $dlg 'requirements')
@@ -1361,7 +1386,7 @@ $reqBtn.Add_Click({
 })
 $conflictBtn.Add_Click({ $e = Get-SelectedInstalled; Show-ConflictsDialog $(if ($e) { $e.Id } else { $null }) })
 $instReqBtn.Add_Click({ Invoke-RequirementsForInstalled })
-$refreshBtn.Add_Click({ Import-ModList })
+$refreshBtn.Add_Click({ Import-ModList -Force })
 
 $script:SearchTimer = New-Object Windows.Forms.Timer
 $script:SearchTimer.Interval = 250
@@ -1382,7 +1407,7 @@ $script:ModList.Add_ColumnClick({
 })
 # debounce selection so arrowing through the list does not fire a request per row
 $script:SelectTimer = New-Object Windows.Forms.Timer
-$script:SelectTimer.Interval = 200
+$script:SelectTimer.Interval = 350
 $script:SelectTimer.Add_Tick({ $script:SelectTimer.Stop(); Show-ModDetails })
 $script:ModList.Add_SelectedIndexChanged({ if ($script:ModList.SelectedItems.Count) { $script:SelectTimer.Stop(); $script:SelectTimer.Start() } })
 $script:ModList.Add_DoubleClick({ $m = Get-SelectedMod; if ($m) { Start-Process (Get-NexusModPageUrl $m.ModId) } })
@@ -1449,10 +1474,11 @@ $script:Form.Add_Shown({
     if (Update-PmpHandlerPath) { Set-Status 'Updated the nxm:// handler to this copy of the app.' }
     Update-InstalledList
     [void](Get-PmpQueuedLinks)   # drop stale links from a previous session
-    # refresh the Premium/Free flag for a saved key
+    # refresh the Premium/Free flag for a saved key - at most once a day, not on every start
     $k = Get-PmpApiKey
-    if ($k) {
-        try { $u = Test-NexusApiKey $k; $script:Config.UserName = $u.Name; $script:Config.IsPremium = $u.IsPremium; Save-PmpConfig $script:Config; Update-AccountLabel }
+    $checked = 0; [void][int64]::TryParse([string]$script:Config.KeyCheckedAt, [ref]$checked)
+    if ($k -and (-not $script:Config.UserName -or ((Get-PmpUnixNow) - $checked) -gt 86400)) {
+        try { $u = Test-NexusApiKey $k; $script:Config.UserName = $u.Name; $script:Config.IsPremium = $u.IsPremium; $script:Config.KeyCheckedAt = Get-PmpUnixNow; Save-PmpConfig $script:Config; Update-AccountLabel }
         catch { Set-Status "Could not validate the saved API key: $($_.Exception.Message)" }
     }
     Import-ModList

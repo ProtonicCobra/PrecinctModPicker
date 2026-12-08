@@ -12,6 +12,23 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 
 ### 1.1.1 (2026-12-08)
 
+- **Nexus API rate limits are respected.** Nexus allows 20,000 requests a day per account, then 500 an hour.
+  The app stays far below that:
+  - **Saved lists**: the mod list is reused for 15 minutes, file lists for 30 and requirements for an hour,
+    so restarts and repeat clicks cost nothing. *Refresh* reloads at most once a minute.
+  - **Fewer requests**: requirement checks ask about 20 mods per request, and the API key is checked once a
+    day instead of on every start.
+  - **Its own caps**: it counts every request and stops itself at 250 an hour and 2,500 a day. It also reads
+    the remaining allowance Nexus reports.
+  - **No bursts**: Nexus's Cloudflare protection also limits how fast one internet connection may ask. The
+    app leaves at least 0.4 s between requests, sends at most 30 in any minute, and waits a moment after
+    you stop scrolling the mod list before loading files.
+  - **Slowing down**: if Nexus or Cloudflare ever says "too many requests" (HTTP 429, error 1015), the app
+    waits the time it was given (30 s if none), doubles the wait if it happens again (60 s, 120 s, ...) and
+    after 5 in a row waits until the next hour. It never retries in a loop, shows saved data meanwhile, and
+    explains the pause in plain words instead of showing the raw error.
+  - **Usage in Settings**: *Settings > Nexus API usage* shows how many requests were made.
+
 - **Play The Precinct** button (top right). It starts the game through Steam for Steam installs, or runs
   `Precinct.exe` directly otherwise. If mods can't load (missing or doubled loader, duplicate DLLs), it
   warns you first and offers the conflict resolver.

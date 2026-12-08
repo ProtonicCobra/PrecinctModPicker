@@ -61,6 +61,7 @@ function Get-PmpConfig {
         IsPremium          = $false
         ShowAdult          = $false
         LoaderFilter       = 'All'
+        KeyCheckedAt       = 0
     }
     $p = Join-Path $script:PmpDataDir 'config.json'
     if (Test-Path -LiteralPath $p) {
@@ -215,8 +216,208 @@ function Start-PmpGame([string]$GamePath) {
 }
 # ---------------------------------------------------------------- HTTP
 
+# ---------------------------------------------------------------- Nexus API rate limits
+#
+# Nexus allows 20,000 API requests a day per account (reset 00:00 GMT), then 500 an hour (reset on the hour),
+# and reports what is left in X-RL-* response headers (v1). GraphQL v2 sends no such headers, so the app also
+# limits itself: every request to api.nexusmods.com is counted here and refused well before any real limit.
+# A 429 answer blocks further requests until Nexus says to try again; nothing is ever retried in a loop.
+
+$script:PmpApiHost  = 'api.nexusmods.com'
+#  PerMinute: Cloudflare in front of the API also limits bursts per internet connection, so requests are spaced
+#  (MinGapMs) and at most PerMinute go out in any 60 seconds. Backoff*: a 429 waits Nexus's retry_after (30 s if
+#  none), doubling on each 429 in a row (30, 60, 120 ...) up to BackoffMaxSec; after BackoffStopAfter in a row it
+#  waits for the next hour.
+$script:PmpRateCaps = @{ Hour = 250; Day = 2500; Reserve = 25; EssentialExtra = 50; MinGapMs = 400; PerMinute = 30
+    BackoffBaseSec = 30; BackoffMaxSec = 1800; BackoffStopAfter = 5 }
+$script:PmpRate     = $null
+$script:PmpRecentMs = New-Object Collections.Generic.List[long]
+
+function Get-PmpUnixNow { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+
+function Get-PmpRateState {
+    if ($script:PmpRate) { return $script:PmpRate }
+    $s = @{ HourKey = ''; HourCount = 0; DayKey = ''; DayCount = 0; LastMs = 0; BlockedUntil = 0; Consecutive429 = 0; BlockReason = ''
+        HourlyRemaining = $null; HourlyLimit = $null; DailyRemaining = $null; DailyLimit = $null; ReportHourKey = ''; ReportDayKey = '' }
+    $p = Join-Path $script:PmpDataDir 'ratelimit.json'
+    if (Test-Path -LiteralPath $p) {
+        try { $j = ConvertFrom-Json ([IO.File]::ReadAllText($p)); foreach ($prop in $j.PSObject.Properties) { $s[$prop.Name] = $prop.Value } } catch { }
+    }
+    $script:PmpRate = $s
+    return $s
+}
+
+function Save-PmpRateState {
+    try { Initialize-PmpData; Write-PmpText (Join-Path $script:PmpDataDir 'ratelimit.json') (ConvertTo-Json -InputObject $script:PmpRate) } catch { }
+}
+
+# Starts new hour / day counters when the clock (UTC, like Nexus) has moved on.
+function Update-PmpRateWindow($State) {
+    $now = [DateTime]::UtcNow
+    $hk = $now.ToString('yyyyMMddHH'); $dk = $now.ToString('yyyyMMdd')
+    if ($State.HourKey -ne $hk) { $State.HourKey = $hk; $State.HourCount = 0 }
+    if ($State.DayKey -ne $dk) { $State.DayKey = $dk; $State.DayCount = 0 }
+}
+
+function New-PmpRateError([string]$Text) {
+    $ex = New-Object Exception($Text)
+    $ex.Data['RateLimited'] = $true
+    return $ex
+}
+
+# Throws (without contacting Nexus) when a request now could get near a limit. Essential = a download link the user asked for.
+function Assert-PmpRateBudget([switch]$Essential) {
+    $s = Get-PmpRateState
+    Update-PmpRateWindow $s
+    $now = Get-PmpUnixNow
+    if ([int64]$s.BlockedUntil -gt $now) {
+        throw (New-PmpRateError "$(Get-PmpBlockText $s) Saved data is shown meanwhile.")
+    }
+    $c = $script:PmpRateCaps
+    # bursts: no more than PerMinute requests in any 60 seconds (in this run of the app)
+    $nowMs0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    [void]$script:PmpRecentMs.RemoveAll([Predicate[long]]{ param($t) $t -lt ($nowMs0 - 60000) })
+    $perMin = if ($Essential) { $c.PerMinute + 5 } else { $c.PerMinute }
+    if ($script:PmpRecentMs.Count -ge $perMin) {
+        $secs = [int][Math]::Ceiling((60000 - ($nowMs0 - $script:PmpRecentMs[0])) / 1000)
+        throw (New-PmpRateError "This app already asked Nexus $($script:PmpRecentMs.Count) times in the last minute and is pausing to avoid a rate limit. Try again in about $secs seconds; saved data is shown meanwhile.")
+    }
+    $extra = if ($Essential) { $c.EssentialExtra } else { 0 }
+    $nextHour = [DateTime]::UtcNow.Date.AddHours([DateTime]::UtcNow.Hour + 1).ToLocalTime().ToString('HH:mm')
+    if ([int]$s.HourCount -ge ($c.Hour + $extra)) {
+        throw (New-PmpRateError "This app already made $($s.HourCount) Nexus requests this hour and pauses at $($c.Hour) to stay far below Nexus's limits. Try again after $nextHour.")
+    }
+    if ([int]$s.DayCount -ge ($c.Day + $extra)) {
+        throw (New-PmpRateError "This app already made $($s.DayCount) Nexus requests today and pauses at $($c.Day). Try again after midnight GMT.")
+    }
+    # What Nexus reported: only a problem when the daily allowance AND this hour's allowance are both nearly used.
+    $reserve = if ($Essential) { 3 } else { $c.Reserve }
+    $dayLow = ($s.ReportDayKey -eq $s.DayKey) -and ($null -ne $s.DailyRemaining) -and ([int]$s.DailyRemaining -le $reserve)
+    $hourLow = ($s.ReportHourKey -eq $s.HourKey) -and ($null -ne $s.HourlyRemaining) -and ([int]$s.HourlyRemaining -le $reserve)
+    if ($dayLow -and $hourLow) {
+        throw (New-PmpRateError "Your Nexus API allowance is almost used up ($($s.DailyRemaining) left today, $($s.HourlyRemaining) this hour). Try again after $nextHour.")
+    }
+    # keep requests spaced out
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $wait = [int64]$c.MinGapMs - ($nowMs - [int64]$s.LastMs)
+    if ($wait -gt 0 -and $wait -le $c.MinGapMs) { Start-Sleep -Milliseconds $wait }
+}
+
+# Counts the request and stores what Nexus reported (X-RL-* headers; Retry-After on 429).
+# RetryAfterSeconds: the retry_after value from a 429 body (Cloudflare sends it there, not as a header).
+function Update-PmpRateFromResponse($Headers, [int]$Status, [int]$RetryAfterSeconds = 0, [switch]$Cloudflare) {
+    $s = Get-PmpRateState
+    Update-PmpRateWindow $s
+    $s.HourCount = [int]$s.HourCount + 1; $s.DayCount = [int]$s.DayCount + 1
+    $s.LastMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $script:PmpRecentMs.Add([long]$s.LastMs)
+    if ($Status -ge 200 -and $Status -lt 400) { $s.Consecutive429 = 0; $s.BlockReason = '' }
+    if ($Headers) {
+        $v = 0
+        if ([int]::TryParse([string]$Headers['X-RL-Hourly-Remaining'], [ref]$v)) { $s.HourlyRemaining = $v; $s.ReportHourKey = $s.HourKey }
+        if ([int]::TryParse([string]$Headers['X-RL-Hourly-Limit'], [ref]$v)) { $s.HourlyLimit = $v }
+        if ([int]::TryParse([string]$Headers['X-RL-Daily-Remaining'], [ref]$v)) { $s.DailyRemaining = $v; $s.ReportDayKey = $s.DayKey }
+        if ([int]::TryParse([string]$Headers['X-RL-Daily-Limit'], [ref]$v)) { $s.DailyLimit = $v }
+    }
+    if ($Status -eq 429) {
+        $c = $script:PmpRateCaps
+        $now = Get-PmpUnixNow
+        $nextHour = ([DateTimeOffset]([DateTime]::UtcNow.Date.AddHours([DateTime]::UtcNow.Hour + 1))).ToUnixTimeSeconds()
+        $s.Consecutive429 = [int]$s.Consecutive429 + 1
+        $n = [int]$s.Consecutive429
+        $ra = $RetryAfterSeconds
+        $h = 0
+        if ($ra -le 0 -and $Headers -and [int]::TryParse([string]$Headers['Retry-After'], [ref]$h)) { $ra = $h }
+        if ($ra -le 0) { $ra = $c.BackoffBaseSec }
+        # wait what Nexus asked, doubled for every 429 in a row (30, 60, 120 ...)
+        $wait = [Math]::Min([double]$c.BackoffMaxSec, $ra * [Math]::Pow(2, [Math]::Min($n - 1, 10)))
+        $until = $now + [int64]$wait
+        # the account's hourly allowance is used up: Nexus says when it resets
+        $resetAt = 0
+        if ($Headers -and $Headers['X-RL-Hourly-Reset'] -and [string]$Headers['X-RL-Hourly-Remaining'] -eq '0') {
+            try { $resetAt = ([DateTimeOffset]::Parse([string]$Headers['X-RL-Hourly-Reset'])).ToUnixTimeSeconds() } catch { }
+        }
+        if ($resetAt -gt $until) { $until = $resetAt }
+        if ($n -ge $c.BackoffStopAfter -and $until -lt $nextHour) { $until = $nextHour }
+        $s.BlockedUntil = $until
+        $s.BlockReason = if ($Cloudflare) { 'cloudflare' } else { 'nexus' }
+    }
+    Save-PmpRateState
+}
+
+# "Nexus is limiting ... until 14:05:30 (about 60 seconds)."
+function Get-PmpBlockText($State) {
+    $left = [int64]$State.BlockedUntil - (Get-PmpUnixNow)
+    $at = [DateTimeOffset]::FromUnixTimeSeconds([int64]$State.BlockedUntil).LocalDateTime.ToString('HH:mm:ss')
+    $span = if ($left -lt 120) { "about $left seconds" } else { "about $([int][Math]::Ceiling($left / 60)) minutes" }
+    $who = 'Nexus Mods asked this app to slow down (rate limit).'
+    if ($State.BlockReason -eq 'cloudflare') { $who = 'Nexus Mods (through its Cloudflare protection) is limiting requests from your internet connection.' }
+    $more = if ([int]$State.Consecutive429 -gt 1) { " That was $($State.Consecutive429) limits in a row, so the wait doubles each time." } else { '' }
+    return "$who The app will not contact Nexus again until $at ($span).$more"
+}
+
+# One line for Settings / the status bar.
+function Get-PmpRateSummary {
+    $s = Get-PmpRateState
+    Update-PmpRateWindow $s
+    $c = $script:PmpRateCaps
+    $t = "This app made $($s.HourCount) Nexus API request(s) this hour and $($s.DayCount) today (it stops itself at $($c.Hour) an hour and $($c.Day) a day)."
+    $parts = @()
+    if ($s.ReportDayKey -eq $s.DayKey -and $null -ne $s.DailyRemaining) { $parts += "$($s.DailyRemaining) of $($s.DailyLimit) left today" }
+    if ($s.ReportHourKey -eq $s.HourKey -and $null -ne $s.HourlyRemaining) { $parts += "$($s.HourlyRemaining) of $($s.HourlyLimit) left this hour" }
+    if ($parts.Count) { $t += " Nexus reports $($parts -join ', ')." }
+    if ([int64]$s.BlockedUntil -gt (Get-PmpUnixNow)) { $t += ' ' + (Get-PmpBlockText $s) }
+    return $t
+}
+
+# ---------------------------------------------------------------- response cache (keeps repeat views and restarts off the API)
+
+function Get-PmpCachePath([string]$Key) { return (Join-Path $script:PmpDataDir ('cache\' + (Get-PmpSafeFileName $Key) + '.json')) }
+
+# Text cached under Key if younger than MaxAgeMinutes (any age with -AllowStale), else $null.
+function Get-PmpCachedText([string]$Key, [int]$MaxAgeMinutes, [switch]$AllowStale) {
+    $p = Get-PmpCachePath $Key
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    $age = ([DateTime]::UtcNow - (Get-Item -LiteralPath $p).LastWriteTimeUtc).TotalMinutes
+    if ($AllowStale -or $age -le $MaxAgeMinutes) { return [IO.File]::ReadAllText($p) }
+    return $null
+}
+
+function Set-PmpCachedText([string]$Key, [string]$Text) {
+    $p = Get-PmpCachePath $Key
+    New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($p)) | Out-Null
+    Write-PmpText $p $Text
+}
+
+# Short readable text from an error body (JSON message / Cloudflare title, never a raw page), plus retry_after if given.
+function Get-PmpErrorInfo([string]$Text) {
+    $r = @{ Message = ''; RetryAfter = 0; Cloudflare = $false }
+    $t = if ($Text) { $Text.Trim() } else { '' }
+    if ($t.StartsWith('{')) {
+        try {
+            $j = ConvertFrom-Json $t
+            $ra = 0
+            if ($null -ne $j.retry_after -and [int]::TryParse([string]$j.retry_after, [ref]$ra)) { $r.RetryAfter = $ra }
+            if ($j.error_code -or $j.cloudflare_error -or ([string]$j.error_name) -match '^\d{4}$') { $r.Cloudflare = $true }
+            foreach ($f in 'message', 'title', 'detail', 'error') {
+                $v = $j.$f
+                if ($v -is [string] -and $v) { $r.Message = $v; break }
+            }
+        } catch { }
+    }
+    if (-not $r.Message -and $t -match '(?is)<title>(.*?)</title>') { $r.Message = $Matches[1].Trim() }
+    if (-not $r.Message -and $t -and -not $t.StartsWith('{') -and -not $t.StartsWith('<')) { $r.Message = $t }
+    if ($t -match '(?i)cloudflare') { $r.Cloudflare = $true }
+    $r.Message = ($r.Message -replace '\s+', ' ').Trim()
+    if ($r.Message.Length -gt 200) { $r.Message = $r.Message.Substring(0, 200) + '...' }
+    if (-not $r.Message) { $r.Message = 'no details were given' }
+    return $r
+}
+
 function Invoke-PmpHttp {
-    param([string]$Uri, [string]$Method = 'GET', [hashtable]$Headers = @{}, [string]$Body)
+    param([string]$Uri, [string]$Method = 'GET', [hashtable]$Headers = @{}, [string]$Body, [switch]$Essential)
+    $isApi = ([Uri]$Uri).Host -eq $script:PmpApiHost
+    if ($isApi) { Assert-PmpRateBudget -Essential:$Essential }
     $req = [Net.HttpWebRequest]::Create($Uri)
     $req.Method = $Method
     $req.UserAgent = $script:PmpUserAgent
@@ -234,18 +435,26 @@ function Invoke-PmpHttp {
     }
     try {
         $resp = $req.GetResponse()
+        if ($isApi) { Update-PmpRateFromResponse $resp.Headers ([int]$resp.StatusCode) }
     } catch {
         $we = $_.Exception
         while ($we -and -not ($we -is [Net.WebException])) { $we = $we.InnerException }
         if ($we -and $we.Response) {
             $code = [int]$we.Response.StatusCode
-            $text = (New-Object IO.StreamReader($we.Response.GetResponseStream())).ReadToEnd()
-            $msg = $text
-            try { $j = ConvertFrom-Json $text; if ($j.message) { $msg = $j.message } elseif ($j.error) { $msg = $j.error } } catch { }
-            $ex = New-Object Exception("Nexus returned HTTP ${code}: $msg")
+            $text = ''
+            try { $text = (New-Object IO.StreamReader($we.Response.GetResponseStream())).ReadToEnd() } catch { }
+            $info = Get-PmpErrorInfo $text
+            if ($isApi) { Update-PmpRateFromResponse $we.Response.Headers $code -RetryAfterSeconds $info.RetryAfter -Cloudflare:$info.Cloudflare }
+            if ($code -eq 429) {
+                $ex = New-PmpRateError "$(Get-PmpBlockText (Get-PmpRateState)) Saved data is shown meanwhile."
+                $ex.Data['StatusCode'] = 429
+                throw $ex
+            }
+            $ex = New-Object Exception("Nexus Mods returned an error (HTTP $code): $($info.Message)")
             $ex.Data['StatusCode'] = $code
             throw $ex
         }
+        if ($isApi) { Update-PmpRateFromResponse $null 0 }   # network error: still counts as an attempt
         throw
     }
     try {
@@ -254,18 +463,38 @@ function Invoke-PmpHttp {
     } finally { $resp.Close() }
 }
 
-function Invoke-NexusV1([string]$Path, [string]$ApiKey) {
+function Invoke-NexusV1([string]$Path, [string]$ApiKey, [switch]$Essential) {
     if (-not $ApiKey) { throw 'A Nexus API key is required for this request.' }
-    $json = Invoke-PmpHttp -Uri ("https://api.nexusmods.com/v1/" + $Path) -Headers @{ apikey = $ApiKey }
+    $json = Invoke-PmpHttp -Uri ("https://api.nexusmods.com/v1/" + $Path) -Headers @{ apikey = $ApiKey } -Essential:$Essential
     return (ConvertFrom-Json $json)
 }
 
-function Invoke-NexusGraphQL([string]$Query, [hashtable]$Variables = @{}, [string]$ApiKey) {
-    $body = ConvertTo-Json -Compress -Depth 10 -InputObject @{ query = $Query; variables = $Variables }
-    $h = @{}
-    if ($ApiKey) { $h['apikey'] = $ApiKey }
-    $resp = ConvertFrom-Json (Invoke-PmpHttp -Uri 'https://api.nexusmods.com/v2/graphql' -Method 'POST' -Headers $h -Body $body)
-    if ($resp.errors) { throw ('GraphQL error: ' + (($resp.errors | ForEach-Object { $_.message }) -join '; ')) }
+# CacheKey + MaxAgeMinutes: answer from the disk cache while it is fresh; -Refresh skips it.
+# If Nexus cannot be reached (or the rate limit guard stops the request), an older cached answer is used instead.
+$script:PmpUsedStaleCache = $false
+# -AllowPartial: return the data that came back even if part of the query failed (e.g. one mod of a batch was removed).
+function Invoke-NexusGraphQL([string]$Query, [hashtable]$Variables = @{}, [string]$ApiKey, [string]$CacheKey, [int]$MaxAgeMinutes = 0, [switch]$Refresh, [switch]$AllowPartial) {
+    $text = $null
+    if ($CacheKey -and -not $Refresh) { $text = Get-PmpCachedText $CacheKey $MaxAgeMinutes }
+    if (-not $text) {
+        $body = ConvertTo-Json -Compress -Depth 10 -InputObject @{ query = $Query; variables = $Variables }
+        $h = @{}
+        if ($ApiKey) { $h['apikey'] = $ApiKey }
+        try {
+            $text = Invoke-PmpHttp -Uri 'https://api.nexusmods.com/v2/graphql' -Method 'POST' -Headers $h -Body $body
+            $chk = ConvertFrom-Json $text
+            if ($chk.errors -and -not ($AllowPartial -and $chk.data)) { throw ('GraphQL error: ' + (($chk.errors | ForEach-Object { $_.message }) -join '; ')) }
+            if ($CacheKey) { Set-PmpCachedText $CacheKey $text }
+        } catch {
+            $stale = if ($CacheKey) { Get-PmpCachedText $CacheKey 0 -AllowStale } else { $null }
+            if (-not $stale) { throw }
+            $script:PmpUsedStaleCache = $true
+            $script:PmpStaleReason = if ($_.Exception.Data['RateLimited']) { $_.Exception.Message -replace ' Saved data is shown meanwhile\.$', '' } else { '' }
+            $text = $stale
+        }
+    }
+    $resp = ConvertFrom-Json $text
+    if ($resp.errors -and -not ($AllowPartial -and $resp.data)) { throw ('GraphQL error: ' + (($resp.errors | ForEach-Object { $_.message }) -join '; ')) }
     return $resp.data
 }
 
@@ -353,7 +582,8 @@ function New-PmpMod($ModId, $Name, $Summary, $Author, $Version, $Adult, $Thumb, 
     }
 }
 
-function Get-NexusModsV2([string]$ApiKey) {
+# Cached for 15 minutes (Refresh reloads). 60 mods = 2 requests.
+function Get-NexusModsV2([string]$ApiKey, [switch]$Refresh) {
     $q = @'
 query ($offset: Int, $count: Int) {
   mods(filter: { gameDomainName: [{ value: "theprecinct", op: EQUALS }] }, offset: $offset, count: $count,
@@ -366,7 +596,7 @@ query ($offset: Int, $count: Int) {
     $list = New-Object System.Collections.ArrayList
     $offset = 0; $total = 1
     while ($offset -lt $total) {
-        $d = Invoke-NexusGraphQL -Query $q -Variables @{ offset = $offset; count = 50 } -ApiKey $ApiKey
+        $d = Invoke-NexusGraphQL -Query $q -Variables @{ offset = $offset; count = 50 } -ApiKey $ApiKey -CacheKey ("mods-$offset-" + $(if ($ApiKey) { 'k' } else { 'n' })) -MaxAgeMinutes 15 -Refresh:$Refresh
         $total = [int]$d.mods.totalCount
         $nodes = @($d.mods.nodes)
         if ($nodes.Count -eq 0) { break }
@@ -400,15 +630,18 @@ function Get-NexusModsV1([string]$ApiKey) {
     $updatedIds = @{}
     try { foreach ($u in @(Invoke-NexusV1 "$base/updated.json?period=1w" $ApiKey)) { $updatedIds[[string]$u.mod_id] = $true } } catch { }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $budget = 150   # at most this many requests per load; the rest is fetched on a later load
     for ($id = 1; $id -le $maxId; $id++) {
         $k = [string]$id
         $hit = $cache[$k]
         if ($hit -and -not $updatedIds[$k] -and ($now - [int64]$hit.fetched) -lt 86400) { continue }
+        if ($budget-- -le 0) { break }
         try {
             $m = Invoke-NexusV1 "$base/$id.json" $ApiKey
             $cache[$k] = [pscustomobject]@{ fetched = $now; mod = $m }
         } catch {
-            if ($_.Exception.Data['StatusCode'] -eq 429) { break }
+            # stop at once on a rate limit; whatever was read so far is kept in the cache
+            if ($_.Exception.Data['StatusCode'] -eq 429 -or $_.Exception.Data['RateLimited']) { break }
             $cache[$k] = [pscustomobject]@{ fetched = $now; mod = $null }
         }
     }
@@ -425,10 +658,20 @@ function Get-NexusModsV1([string]$ApiKey) {
 }
 
 # Returns @{ Mods = ArrayList; Source = 'v2'|'v1'; Warning = string }
-function Get-NexusMods([string]$ApiKey) {
+function Get-NexusMods([string]$ApiKey, [switch]$Refresh) {
+    $script:PmpUsedStaleCache = $false
+    $script:PmpStaleReason = ''
     try {
-        return @{ Mods = (Get-NexusModsV2 $ApiKey); Source = 'GraphQL v2'; Warning = $null }
+        $mods = Get-NexusModsV2 $ApiKey -Refresh:$Refresh
+        $w = $null
+        if ($script:PmpUsedStaleCache) {
+            $w = 'Nexus could not be reached, showing the last saved list'
+            if ($script:PmpStaleReason) { $w = "Showing the last saved list. $($script:PmpStaleReason)" }
+        }
+        return @{ Mods = $mods; Source = 'GraphQL v2'; Warning = $w }
     } catch {
+        # never fall back to the much heavier v1 walk because of a rate limit
+        if ($_.Exception.Data['RateLimited']) { throw }
         $err = $_.Exception.Message
         if (-not $ApiKey) { throw "GraphQL v2 failed ($err) and the v1 fallback needs an API key." }
         return @{ Mods = (Get-NexusModsV1 $ApiKey); Source = 'REST v1'; Warning = "GraphQL v2 failed, using v1: $err" }
@@ -452,18 +695,19 @@ function New-PmpFile($FileId, $Name, $Version, $Category, $Description, $Size, $
     }
 }
 
-function Get-NexusModFiles([int]$ModId, [string]$ApiKey) {
+# Cached for 30 minutes.
+function Get-NexusModFiles([int]$ModId, [string]$ApiKey, [switch]$Refresh) {
     $list = New-Object System.Collections.ArrayList
     try {
         $q = 'query ($modId: ID!, $gameId: ID!) { modFiles(modId: $modId, gameId: $gameId) { fileId name version category description size sizeInBytes date uri } }'
-        $d = Invoke-NexusGraphQL -Query $q -Variables @{ modId = "$ModId"; gameId = "$($script:PmpGameId)" } -ApiKey $ApiKey
+        $d = Invoke-NexusGraphQL -Query $q -Variables @{ modId = "$ModId"; gameId = "$($script:PmpGameId)" } -ApiKey $ApiKey -CacheKey "files-$ModId" -MaxAgeMinutes 30 -Refresh:$Refresh
         foreach ($f in @($d.modFiles)) {
             if (-not $f) { continue }
             $size = if ($f.sizeInBytes) { [int64]$f.sizeInBytes } elseif ($f.size) { [int64]$f.size * 1024 } else { $null }
             [void]$list.Add((New-PmpFile $f.fileId $f.name $f.version $f.category $f.description $size (ConvertFrom-PmpUnixTime $f.date) $null))
         }
     } catch {
-        if (-not $ApiKey) { throw }
+        if (-not $ApiKey -or $_.Exception.Data['RateLimited']) { throw }
         $r = Invoke-NexusV1 "games/$($script:PmpGameDomain)/mods/$ModId/files.json" $ApiKey
         foreach ($f in @($r.files)) {
             [void]$list.Add((New-PmpFile $f.file_id $f.name $f.version $f.category_name $f.description $f.size_in_bytes (ConvertFrom-PmpUnixTime $f.uploaded_timestamp) $f.file_name))
@@ -477,7 +721,7 @@ function Get-NexusModFiles([int]$ModId, [string]$ApiKey) {
 function Get-NexusModInfo([int]$ModId, [string]$ApiKey) {
     try {
         $q = 'query ($modId: ID!, $gameId: ID!) { mod(modId: $modId, gameId: $gameId) { modId name version } }'
-        $d = Invoke-NexusGraphQL -Query $q -Variables @{ modId = "$ModId"; gameId = "$($script:PmpGameId)" } -ApiKey $ApiKey
+        $d = Invoke-NexusGraphQL -Query $q -Variables @{ modId = "$ModId"; gameId = "$($script:PmpGameId)" } -CacheKey "info-$ModId" -MaxAgeMinutes 60
         $n = $d.mod
         if ($n) { return [pscustomobject]@{ ModId = $ModId; Name = $n.name; Version = $n.version } }
     } catch { }
@@ -503,7 +747,7 @@ function Get-NexusModPageUrl([int]$ModId) { return "https://www.nexusmods.com/$(
 function Get-NexusDownloadUri([int]$ModId, [int]$FileId, [string]$ApiKey, [string]$Key, [string]$Expires) {
     $path = "games/$($script:PmpGameDomain)/mods/$ModId/files/$FileId/download_link.json"
     if ($Key) { $path += '?key=' + [Uri]::EscapeDataString($Key) + '&expires=' + [Uri]::EscapeDataString($Expires) }
-    $links = @(Invoke-NexusV1 $path $ApiKey)
+    $links = @(Invoke-NexusV1 $path $ApiKey -Essential)
     if ($links.Count -eq 0 -or -not $links[0].URI) { throw 'Nexus returned no download link.' }
     return [string]$links[0].URI
 }
@@ -1322,9 +1566,49 @@ function Disable-PmpDuplicateDlls([string]$GamePath, [string]$KeepRel, [string[]
 # ---------------------------------------------------------------- requirements (from the mod page on Nexus)
 
 # Both the Nexus requirements and the off-site ones (external links) that the author listed on the mod page.
-function Get-NexusModRequirements([int]$ModId) {
-    $q = 'query ($modId: ID!, $gameId: ID!) { mod(modId: $modId, gameId: $gameId) { modId name modRequirements { nexusRequirements { nodes { modId modName url notes externalRequirement gameId } } } } }'
-    $d = Invoke-NexusGraphQL -Query $q -Variables @{ modId = "$ModId"; gameId = "$($script:PmpGameId)" }
+$script:PmpReqFields = 'modId name modRequirements { nexusRequirements { nodes { modId modName url notes externalRequirement gameId } } }'
+
+# Requirement data for many mods at once: from the cache (1 hour), the rest in batches of 20 mods per request.
+# Returns @{ modId = node }.  When Nexus cannot be reached, older cached data is used if there is any.
+function Get-NexusRequirementNodes([int[]]$ModIds, [switch]$Refresh) {
+    $out = @{}
+    $missing = New-Object System.Collections.ArrayList
+    foreach ($id in ($ModIds | Select-Object -Unique)) {
+        $txt = if ($Refresh) { $null } else { Get-PmpCachedText "req-$id" 60 }
+        # "null" = Nexus said the mod does not exist (remembered too, so it is not asked again every time)
+        if ($txt) { $o = ConvertFrom-Json $txt; if ($o) { $out[$id] = $o } } else { [void]$missing.Add($id) }
+    }
+    for ($i = 0; $i -lt $missing.Count; $i += 20) {
+        $chunk = @($missing[$i..([Math]::Min($i + 19, $missing.Count - 1))])
+        $parts = for ($j = 0; $j -lt $chunk.Count; $j++) { "m${j}: mod(modId: `"$($chunk[$j])`", gameId: `"$($script:PmpGameId)`") { $($script:PmpReqFields) }" }
+        try {
+            $d = Invoke-NexusGraphQL -Query ('{ ' + ($parts -join ' ') + ' }') -AllowPartial
+            for ($j = 0; $j -lt $chunk.Count; $j++) {
+                $node = $d."m$j"
+                if ($node) { Set-PmpCachedText "req-$($chunk[$j])" (ConvertTo-Json -InputObject $node -Depth 8 -Compress); $out[$chunk[$j]] = $node }
+            }
+        } catch {
+            $err = $_
+            if ($err.Exception.Message -like 'GraphQL error:*' -and $chunk.Count -gt 1) {
+                # one mod in the batch is gone (removed / hidden): ask for the others one by one, skip the missing ones
+                foreach ($id in $chunk) {
+                    try {
+                        $one = Invoke-NexusGraphQL -Query "{ m0: mod(modId: `"$id`", gameId: `"$($script:PmpGameId)`") { $($script:PmpReqFields) } }"
+                        if ($one.m0) { Set-PmpCachedText "req-$id" (ConvertTo-Json -InputObject $one.m0 -Depth 8 -Compress); $out[$id] = $one.m0 }
+                    } catch { if ($_.Exception.Data['RateLimited']) { throw }; if ($_.Exception.Message -like 'GraphQL error:*') { Set-PmpCachedText "req-$id" 'null' } }
+                }
+                continue
+            }
+            $any = $false
+            foreach ($id in $chunk) { $txt = Get-PmpCachedText "req-$id" 0 -AllowStale; if ($txt) { $out[$id] = ConvertFrom-Json $txt; $any = $true } }
+            if (-not $any) { throw $err }
+        }
+    }
+    return $out
+}
+
+function Get-NexusModRequirements([int]$ModId, [switch]$Refresh) {
+    $d = [pscustomobject]@{ mod = (Get-NexusRequirementNodes @($ModId) -Refresh:$Refresh)[$ModId] }
     $list = New-Object System.Collections.ArrayList
     foreach ($r in @($d.mod.modRequirements.nexusRequirements.nodes)) {
         if (-not $r) { continue }

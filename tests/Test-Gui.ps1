@@ -13,6 +13,9 @@ function Invoke-App([string[]]$AppArgs) {
 $root = Join-Path $env:TEMP 'pmp-gui-test'
 if (Test-Path $root) { Remove-Item -Recurse -Force $root }
 $env:PMP_DATADIR = Join-Path $root 'data'
+# reuse Nexus answers saved by earlier test runs (see Test-Core.ps1), so the self-test sends few or no requests
+$sharedCache = Join-Path $env:TEMP 'pmp-test-cache'
+if ($env:PMP_TEST_FRESH -ne '1' -and (Test-Path $sharedCache)) { New-Item -ItemType Directory -Force "$env:PMP_DATADIR\cache" | Out-Null; Copy-Item "$sharedCache\*" "$env:PMP_DATADIR\cache" -Force }
 . (Join-Path $ModPickerDir 'ModPicker.Core.ps1')
 # fake game folder with MelonLoader markers + one installed mod
 $game = Join-Path $root 'The Precinct'
@@ -38,4 +41,6 @@ $code = Invoke-App @('-GamePath', $game, '-ScreenshotDir', $OutDir, '-PreviewArc
 if (Test-Path "$OutDir\selftest.log") { Get-Content "$OutDir\selftest.log" }
 "exit: $code"
 Get-ChildItem $OutDir | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+if (Test-Path "$env:PMP_DATADIR\cache") { New-Item -ItemType Directory -Force $sharedCache | Out-Null; Copy-Item "$env:PMP_DATADIR\cache\*" $sharedCache -Force }
+if (Test-Path "$env:PMP_DATADIR\ratelimit.json") { $rl = ConvertFrom-Json (Get-Content -Raw "$env:PMP_DATADIR\ratelimit.json"); "Nexus requests made by the GUI self-test: $($rl.HourCount)" }
 Remove-Item -Recurse -Force $root
