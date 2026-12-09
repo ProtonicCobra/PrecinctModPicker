@@ -62,6 +62,9 @@ function Get-PmpConfig {
         ShowAdult          = $false
         LoaderFilter       = 'All'
         KeyCheckedAt       = 0
+        CheckModUpdates    = $true
+        CheckAppUpdates    = $true
+        AppUpdateCheckedAt = 0
     }
     $p = Join-Path $script:PmpDataDir 'config.json'
     if (Test-Path -LiteralPath $p) {
@@ -1369,6 +1372,401 @@ function Get-PmpEntryLoader($Entry) {
 
 function Get-PmpDllCount($Entry) {
     return @(@($Entry.Files) | Where-Object { $_ -and $_.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) }).Count
+}
+
+# ---------------------------------------------------------------- mod updates
+#
+# Like the Nexus site: an installed mod is out of date when the mod's version on Nexus is newer than the installed
+# one, or when the mod was updated after you installed it. Step 1 uses the saved mod list (no requests). Step 2 asks
+# for the file list of only those mods (cached 30 minutes) to find the new file that replaces yours: the page date
+# also changes when the author only edits the description, so a mod is only reported once a newer file is found.
+
+# -1 / 0 / 1. Numeric parts compare as numbers ("1.10" > "1.9"); a leading v and build suffixes (+abc, -beta) are handled.
+function Compare-PmpVersion([string]$A, [string]$B) {
+    $norm = { param($v) ([string]$v).Trim() -replace '^[vV]\.?\s*', '' -replace '\+.*$', '' }
+    $a = & $norm $A; $b = & $norm $B
+    if ($a -eq $b) { return 0 }
+    $pa = @($a -split '[.\-_ ]' | Where-Object { $_ -ne '' }); $pb = @($b -split '[.\-_ ]' | Where-Object { $_ -ne '' })
+    for ($i = 0; $i -lt [Math]::Max($pa.Count, $pb.Count); $i++) {
+        $x = if ($i -lt $pa.Count) { $pa[$i] } else { '0' }
+        $y = if ($i -lt $pb.Count) { $pb[$i] } else { '0' }
+        $nx = 0L; $ny = 0L
+        $isX = [int64]::TryParse($x, [ref]$nx); $isY = [int64]::TryParse($y, [ref]$ny)
+        if ($isX -and $isY) { if ($nx -ne $ny) { return [Math]::Sign($nx - $ny) } ; continue }
+        # 1.0 > 1.0-beta: a text part after the numbers means a pre-release
+        if ($isX -and -not $isY) { return 1 }
+        if ($isY -and -not $isX) { return -1 }
+        $c = [string]::Compare($x, $y, $true)
+        if ($c) { return [Math]::Sign($c) }
+    }
+    return 0
+}
+
+function ConvertFrom-PmpInstalledAt([string]$Text) {
+    $d = [DateTime]::MinValue
+    if ([DateTime]::TryParseExact($Text, 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$d)) { return $d }
+    if ([DateTime]::TryParse($Text, [ref]$d)) { return $d }
+    return $null
+}
+
+# "Cool Mod v1.2 (MelonLoader)" -> "coolmodmelonloader": file names without versions, to match a file to its newer upload.
+function Get-PmpFileStem([string]$Name) {
+    return (([string]$Name).ToLowerInvariant() -replace 'v?\d+(\.\d+)+[a-z]?', '' -replace '[^a-z]', '')
+}
+
+# Step 1 (no requests). Returns @{ State = 'Newer' | 'Changed' | 'Current' | 'Unknown'; NexusVersion; NexusUpdated }.
+#   Newer   - Nexus lists a higher version than the installed one
+#   Changed - same or unknown version, but the mod page was updated after the install: check the files
+function Get-PmpUpdateHint($Entry, $Mod) {
+    $r = @{ State = 'Unknown'; NexusVersion = ''; NexusUpdated = $null }
+    if (-not $Mod -or -not $Entry -or -not [int]$Entry.ModId) { return $r }
+    $r.NexusVersion = [string]$Mod.Version; $r.NexusUpdated = $Mod.Updated
+    $installed = ConvertFrom-PmpInstalledAt ([string]$Entry.InstalledAt)
+    if ($Mod.Version -and $Entry.Version -and (Compare-PmpVersion $Mod.Version $Entry.Version) -gt 0) { $r.State = 'Newer'; return $r }
+    # an hour of slack: the install itself often happens right after the upload
+    if ($installed -and $Mod.Updated -and ([DateTime]$Mod.Updated) -gt $installed.AddHours(1)) { $r.State = 'Changed'; return $r }
+    $r.State = 'Current'
+    return $r
+}
+
+# Step 2: the newer file that replaces the installed one, or $null. Files = Get-NexusModFiles output.
+function Find-PmpUpdateFile($Entry, $Files) {
+    $files = @($Files | Where-Object { $_ })
+    if (-not $files.Count) { return $null }
+    $mine = $files | Where-Object { $_.FileId -eq [int]$Entry.FileId } | Select-Object -First 1
+    $installed = ConvertFrom-PmpInstalledAt ([string]$Entry.InstalledAt)
+    $since = if ($mine -and $mine.Date) { [DateTime]$mine.Date } elseif ($installed) { $installed.AddHours(1) } else { [DateTime]::MinValue }
+    $cat = if ($mine -and -not $mine.IsOld) { $mine.Category } else { 'MAIN' }
+    $stem = Get-PmpFileStem $(if ($mine) { $mine.Name } else { $Entry.FileName })
+    $newer = @($files | Where-Object { -not $_.IsOld -and $_.FileId -ne [int]$Entry.FileId -and $_.Date -and ([DateTime]$_.Date) -gt $since })
+    if (-not $newer.Count) {
+        # the author moved your file to Old versions / Archived: the current main file replaces it
+        if ($mine -and $mine.IsOld) { $newer = @($files | Where-Object { -not $_.IsOld -and $_.Category -eq 'MAIN' }) }
+        if (-not $newer.Count) { return $null }
+    }
+    # best match: same file name without versions, then same category, then the newest
+    $pick = $newer | Sort-Object @{ Expression = { if ($stem -and (Get-PmpFileStem $_.Name) -eq $stem) { 0 } else { 1 } } },
+        @{ Expression = { if ($_.Category -eq $cat) { 0 } else { 1 } } }, @{ Expression = { [DateTime]$_.Date }; Descending = $true } | Select-Object -First 1
+    # an optional/misc upload with a different name is not an update of a main file
+    if ($stem -and (Get-PmpFileStem $pick.Name) -ne $stem -and $pick.Category -ne $cat) { return $null }
+    if ($pick.Version -and $Entry.Version -and (Compare-PmpVersion $pick.Version $Entry.Version) -lt 0) { return $null }
+    return $pick
+}
+
+# Both steps for every installed Nexus mod. Mods = the saved mod list; at most MaxFileChecks file lists are requested.
+# Returns entry Id -> @{ State = 'Update' | 'Current' | 'Unknown' | 'NotChecked'; File; NexusVersion; Note }
+function Get-PmpModUpdates($Manifest, $Mods, [string]$ApiKey, [int]$MaxFileChecks = 10) {
+    $out = @{}
+    $byId = @{}
+    foreach ($m in @($Mods)) { if ($m) { $byId[[int]$m.ModId] = $m } }
+    $checks = 0
+    foreach ($e in @($Manifest)) {
+        if (-not $e -or -not [int]$e.ModId) { continue }
+        $hint = Get-PmpUpdateHint $e $byId[[int]$e.ModId]
+        $res = @{ State = 'Current'; File = $null; NexusVersion = $hint.NexusVersion; Note = '' }
+        if ($hint.State -eq 'Unknown') { $res.State = 'Unknown'; $res.Note = 'Not in the Nexus mod list (removed or hidden?)' }
+        elseif ($hint.State -ne 'Current') {
+            if ($checks -ge $MaxFileChecks) { $res.State = 'NotChecked'; $res.Note = 'Not checked yet (limit per check reached)' }
+            else {
+                $checks++
+                try {
+                    $f = Find-PmpUpdateFile $e (Get-NexusModFiles ([int]$e.ModId) $ApiKey)
+                    if ($f) { $res.State = 'Update'; $res.File = $f; $res.Note = "New file: $($f.Name) v$($f.Version) ($(([DateTime]$f.Date).ToString('yyyy-MM-dd')))" }
+                    elseif ($hint.State -eq 'Newer') { $res.State = 'Update'; $res.Note = "Nexus lists v$($hint.NexusVersion); pick the file on the mod page" }
+                } catch {
+                    if ($_.Exception.Data['RateLimited']) { $res.State = 'NotChecked'; $res.Note = 'Paused (Nexus rate limit)'; $checks = $MaxFileChecks }
+                    elseif ($hint.State -eq 'Newer') { $res.State = 'Update'; $res.Note = "Nexus lists v$($hint.NexusVersion)" }
+                    else { $res.State = 'NotChecked'; $res.Note = $_.Exception.Message }
+                }
+            }
+        }
+        $out[[string]$e.Id] = $res
+    }
+    return $out
+}
+
+# ---------------------------------------------------------------- mods installed by hand ("Refresh install folder")
+#
+# Each top-level .dll (or .dll.disabled) and each folder holding a .dll in these loader folders counts as one mod.
+# Anything already in the installed list - or a folder holding any listed file (configs a mod wrote at runtime) - is
+# skipped. UserData is left alone so settings are never adopted (and later deleted by an uninstall) by mistake.
+$script:PmpScanDirs = @('Mods', 'Plugins', 'UserLibs', 'BepInEx\plugins', 'BepInEx\patchers')
+
+function Get-PmpTrackedSet($Manifest) {
+    $set = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in @($Manifest)) { foreach ($f in @($e.Files)) { if ($f) { [void]$set.Add($f) } } }
+    return , $set
+}
+
+# Rel path as the manifest stores it: a disabled .dll is listed under its enabled name.
+function Get-PmpEnabledRel([string]$Rel) {
+    if ($Rel.EndsWith('.dll.disabled', [StringComparison]::OrdinalIgnoreCase)) { return $Rel.Substring(0, $Rel.Length - '.disabled'.Length) }
+    return $Rel
+}
+
+# "CoolMod_ML" / "Cool-Mod.dll" -> "coolmod"
+function Get-PmpNameKey([string]$Name) {
+    $n = ([string]$Name).ToLowerInvariant() -replace '\.dll(\.disabled)?$', '' -replace '(melonloader|bepinex|il2cpp|[-_ ]ml|[-_ ]bie)$', ''
+    return ($n -replace '[^a-z0-9]', '')
+}
+
+# The Nexus mod a found DLL most likely belongs to, or $null. Only a clear match: same name, or one name contains
+# the other (at least 6 letters) and no other mod matches as well.
+function Find-PmpNexusMatch([string]$Name, $Mods) {
+    $k = Get-PmpNameKey $Name
+    if ($k.Length -lt 3) { return $null }
+    $exact = @($Mods | Where-Object { $_ -and (Get-PmpNameKey $_.Name) -eq $k })
+    if ($exact.Count -eq 1) { return $exact[0] }
+    if ($exact.Count -gt 1) { return $null }
+    if ($k.Length -lt 6) { return $null }
+    $part = @($Mods | Where-Object { $_ -and ($mk = Get-PmpNameKey $_.Name) -and $mk.Length -ge 6 -and ($mk.Contains($k) -or $k.Contains($mk)) })
+    if ($part.Count -eq 1) { return $part[0] }
+    return $null
+}
+
+<#
+  Returns @{ Found = list of @{ Name; Version; Loader; Files (rel, enabled names); Dirs; Enabled; Date; Where; Match };
+             Missing = installed-list entries none of whose files are in the game folder any more }
+#>
+function Find-PmpUntrackedMods([string]$GamePath, $Mods) {
+    $found = New-Object System.Collections.ArrayList
+    $missing = New-Object System.Collections.ArrayList
+    if (-not $GamePath -or -not (Test-Path -LiteralPath $GamePath)) { return @{ Found = $found; Missing = $missing } }
+    $man = Get-PmpManifest
+    $tracked = Get-PmpTrackedSet $man
+    foreach ($d in $script:PmpScanDirs) {
+        $dir = Join-Path $GamePath $d
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $loader = if ($d -like 'BepInEx*') { 'BepInEx' } else { 'MelonLoader' }
+        foreach ($item in (Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+            if ($item.PSIsContainer) {
+                $all = @(Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -File -ErrorAction SilentlyContinue)
+                $rels = @($all | ForEach-Object { Get-PmpEnabledRel (Get-PmpRelativePath $GamePath $_.FullName) })
+                if (-not $rels.Count) { continue }
+                if (@($rels | Where-Object { $tracked.Contains($_) }).Count) { continue }
+                $dlls = @($all | Where-Object { $_.Name -match '(?i)\.dll(\.disabled)?$' })
+                if (-not $dlls.Count) { continue }
+                $main = $dlls | Where-Object { (Get-PmpNameKey $_.Name) -eq (Get-PmpNameKey $item.Name) } | Select-Object -First 1
+                if (-not $main) { $main = $dlls | Sort-Object Length -Descending | Select-Object -First 1 }
+                [void]$found.Add([pscustomobject]@{
+                    Name = $item.Name; Version = [string](Get-PmpFileVersion $main.FullName); Loader = $loader
+                    Files = $rels; Dirs = @(Get-PmpRelativePath $GamePath $item.FullName)
+                    Enabled = [bool]@($dlls | Where-Object { $_.Extension -eq '.dll' }).Count
+                    Date = ($all | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime
+                    Where = $d; Match = (Find-PmpNexusMatch $item.Name $Mods) })
+            } elseif ($item.Name -match '(?i)\.dll(\.disabled)?$') {
+                $rel = Get-PmpEnabledRel (Get-PmpRelativePath $GamePath $item.FullName)
+                if ($tracked.Contains($rel)) { continue }
+                # a .dll and its .dll.disabled twin are one mod
+                if (@($found | Where-Object { $_.Files.Count -eq 1 -and $_.Files[0] -eq $rel }).Count) { continue }
+                $base = [IO.Path]::GetFileNameWithoutExtension((Get-PmpEnabledRel $item.Name))
+                [void]$found.Add([pscustomobject]@{
+                    Name = $base; Version = [string](Get-PmpFileVersion $item.FullName); Loader = $loader
+                    Files = @($rel); Dirs = @(); Enabled = ($item.Extension -eq '.dll'); Date = $item.LastWriteTime
+                    Where = $d; Match = (Find-PmpNexusMatch $base $Mods) })
+            }
+        }
+    }
+    foreach ($e in $man) {
+        $files = @(@($e.Files) | Where-Object { $_ })
+        if (-not $files.Count) { continue }
+        $present = @($files | Where-Object { (Test-Path -LiteralPath (Join-Path $GamePath $_)) -or (Test-Path -LiteralPath ((Join-Path $GamePath $_) + '.disabled')) })
+        if (-not $present.Count) { [void]$missing.Add($e) }
+    }
+    return @{ Found = $found; Missing = $missing }
+}
+
+# Adds found mods to the installed list. Nothing in the game folder is changed (no backups: there was no "before").
+function Add-PmpFoundMods($Found) {
+    $man = Get-PmpManifest
+    $added = New-Object System.Collections.ArrayList
+    foreach ($f in @($Found)) {
+        $m = $f.Match
+        $e = [pscustomobject]@{
+            Id = [guid]::NewGuid().ToString('N'); Name = $(if ($m) { $m.Name } else { $f.Name }); Version = $f.Version
+            ModId = $(if ($m) { [int]$m.ModId } else { 0 }); FileId = 0
+            FileName = "found in $($f.Where) (installed by hand)"; InstalledAt = ([DateTime]$f.Date).ToString('yyyy-MM-dd HH:mm')
+            Enabled = [bool]$f.Enabled; Files = @($f.Files); Backups = @(); Dirs = @($f.Dirs); Prefer = @(); Found = $true
+        }
+        [void]$man.Add($e); [void]$added.Add($e)
+    }
+    Save-PmpManifest $man
+    return , $added
+}
+
+# ---------------------------------------------------------------- mod settings (config editor)
+#
+# MelonLoader keeps every mod's settings in UserData\MelonPreferences.cfg (TOML, one [Category] per mod).
+# BepInEx writes one BepInEx\config\<plugin>.cfg per plugin, with "## description", "# Setting type:",
+# "# Default value:", "# Acceptable values:" / "# Acceptable value range:" comments above each setting.
+# Saving changes only the lines of settings that were edited; comments, order and everything else stay as they are,
+# and the old file is copied to data\config-backups first. Other config files in UserData get a plain text editor.
+
+function Get-PmpConfigBackupDir { return (Join-Path $script:PmpDataDir 'config-backups') }
+
+# True when the game is running (both loaders write their config files back when the game closes).
+function Test-PmpGameRunning { return [bool](Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($script:PmpGameExe)) -ErrorAction SilentlyContinue) }
+
+# Settings files: @{ Kind = 'Melon' | 'BepInEx' | 'Text'; Path; Rel; Title }
+function Get-PmpConfigFiles([string]$GamePath) {
+    $out = New-Object System.Collections.ArrayList
+    if (-not $GamePath -or -not (Test-Path -LiteralPath $GamePath)) { return , $out }
+    $mp = Join-Path $GamePath 'UserData\MelonPreferences.cfg'
+    if (Test-Path -LiteralPath $mp) { [void]$out.Add(@{ Kind = 'Melon'; Path = $mp; Rel = 'UserData\MelonPreferences.cfg'; Title = 'MelonLoader mods' }) }
+    $bc = Join-Path $GamePath 'BepInEx\config'
+    if (Test-Path -LiteralPath $bc) {
+        foreach ($f in (Get-ChildItem -LiteralPath $bc -Filter '*.cfg' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            $title = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+            if ($title -eq 'BepInEx') { $title = 'BepInEx (loader)' }
+            [void]$out.Add(@{ Kind = 'BepInEx'; Path = $f.FullName; Rel = (Get-PmpRelativePath $GamePath $f.FullName); Title = $title })
+        }
+    }
+    $ud = Join-Path $GamePath 'UserData'
+    if (Test-Path -LiteralPath $ud) {
+        foreach ($f in (Get-ChildItem -LiteralPath $ud -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(json|toml|cfg|ini|xml|yaml|yml|txt)$' -and $_.Length -lt 2MB } | Sort-Object FullName)) {
+            $rel = Get-PmpRelativePath $GamePath $f.FullName
+            if ($rel -ieq 'UserData\MelonPreferences.cfg') { continue }
+            [void]$out.Add(@{ Kind = 'Text'; Path = $f.FullName; Rel = $rel; Title = $rel.Substring('UserData\'.Length) })
+        }
+    }
+    return , $out
+}
+
+function Read-PmpLines([string]$Path) {
+    $t = [IO.File]::ReadAllText($Path)
+    return @{ Lines = [Collections.Generic.List[string]]@($t -split '\r?\n'); Crlf = ($t -match '\r\n') }
+}
+
+# Parses a MelonPreferences.cfg (TOML) or BepInEx .cfg. Returns a list of settings:
+#   @{ Section; Key; Value (as in the file); Line; Type = 'Bool' | 'Int' | 'Float' | 'Enum' | 'Text' | 'Raw';
+#      Quoted; Default; Allowed; Min; Max; Description }
+function Read-PmpConfigSettings([string]$Path, [string]$Kind) {
+    $doc = Read-PmpLines $Path
+    $list = New-Object System.Collections.ArrayList
+    $section = ''; $desc = @(); $meta = @{}
+    for ($i = 0; $i -lt $doc.Lines.Count; $i++) {
+        $line = $doc.Lines[$i]; $tr = $line.Trim()
+        if (-not $tr) { if ($Kind -eq 'Melon') { $desc = @(); $meta = @{} }; continue }
+        if ($tr -match '^\[(.+)\]$') { $section = $Matches[1].Trim().Trim('"'); $desc = @(); $meta = @{}; continue }
+        if ($tr.StartsWith('#')) {
+            $c = $tr.TrimStart('#').Trim()
+            if ($c -match '^Setting type:\s*(.+)$') { $meta.Type = $Matches[1].Trim() }
+            elseif ($c -match '^Default value:\s*(.*)$') { $meta.Default = $Matches[1].Trim() }
+            elseif ($c -match '^Acceptable values:\s*(.+)$') { $meta.Allowed = @($Matches[1] -split ',\s*' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+            elseif ($c -match '^Acceptable value range:\s*From\s+(\S+)\s+to\s+(\S+)') { $meta.Min = $Matches[1]; $meta.Max = $Matches[2] }
+            elseif ($c -match '^Multiple values can be set') { $meta.Flags = $true }
+            elseif ($c) { $desc += $c }
+            continue
+        }
+        if ($tr -match '^("?)([^"=]+?)\1\s*=\s*(.*)$') {
+            $key = $Matches[2].Trim(); $raw = $Matches[3].Trim()
+            # a TOML comment after the value
+            if ($Kind -eq 'Melon' -and -not $raw.StartsWith('"') -and $raw -match '^(.*?)\s+#') { $raw = $Matches[1] }
+            $s = @{ Section = $section; Key = $key; Value = $raw; Line = $i; Quoted = $false; Default = $meta.Default; Allowed = $meta.Allowed
+                Min = $meta.Min; Max = $meta.Max; Description = ($desc -join "`n"); Type = 'Text' }
+            $st = [string]$meta.Type
+            if ($Kind -eq 'Melon') {
+                if ($raw -match '^"((?:[^"\\]|\\.)*)"\s*(#.*)?$') { $s.Quoted = $true; $s.Value = ($Matches[1] -replace '\\"', '"' -replace '\\\\', '\') }
+                elseif ($raw -match '^(true|false)$') { $s.Type = 'Bool' }
+                elseif ($raw -match '^[+-]?\d+$') { $s.Type = 'Int' }
+                elseif ($raw -match '^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$') { $s.Type = 'Float' }
+                elseif ($raw -match '^[\[{]') { $s.Type = 'Raw' }
+            } else {
+                if ($st -eq 'Boolean') { $s.Type = 'Bool' }
+                elseif ($st -match '^(Int32|Int64|Int16|Byte|SByte|UInt16|UInt32|UInt64)$') { $s.Type = 'Int' }
+                elseif ($st -match '^(Single|Double|Decimal)$') { $s.Type = 'Float' }
+                elseif ($meta.Allowed -and -not $meta.Flags) { $s.Type = 'Enum' }
+                elseif (-not $st -and $raw -match '^(true|false)$') { $s.Type = 'Bool' }
+            }
+            [void]$list.Add($s)
+            $desc = @(); $meta = @{}
+            continue
+        }
+    }
+    return , $list
+}
+
+# Text written back for a setting.
+function Format-PmpConfigValue($Setting, [string]$Value) {
+    switch ($Setting.Type) {
+        'Bool'  { return $(if ($Value -match '^(?i)true$') { 'true' } else { 'false' }) }
+        'Int'   { $n = 0L; if (-not [int64]::TryParse($Value.Trim(), [ref]$n)) { throw "'$($Setting.Key)' needs a whole number." }
+                  if ($Setting.Min -and $Setting.Max -and ($n -lt [double]$Setting.Min -or $n -gt [double]$Setting.Max)) { throw "'$($Setting.Key)' must be between $($Setting.Min) and $($Setting.Max)." }
+                  return [string]$n }
+        'Float' { $d = 0.0; if (-not [double]::TryParse($Value.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { throw "'$($Setting.Key)' needs a number (use a dot for decimals)." }
+                  if ($Setting.Min -and $Setting.Max -and ($d -lt [double]::Parse($Setting.Min, [Globalization.CultureInfo]::InvariantCulture) -or $d -gt [double]::Parse($Setting.Max, [Globalization.CultureInfo]::InvariantCulture))) { throw "'$($Setting.Key)' must be between $($Setting.Min) and $($Setting.Max)." }
+                  return $Value.Trim() }
+    }
+    if ($Setting.Quoted) { return '"' + ($Value -replace '\\', '\\' -replace '"', '\"') + '"' }
+    return $Value
+}
+
+# Changes = @{ <line number> = <new value as the user typed it> }. Backs the file up first. Returns the backup path.
+function Save-PmpConfigSettings([string]$Path, $Settings, [hashtable]$Changes) {
+    $doc = Read-PmpLines $Path
+    foreach ($ln in $Changes.Keys) {
+        $s = $Settings | Where-Object { $_.Line -eq [int]$ln } | Select-Object -First 1
+        if (-not $s) { continue }
+        $new = Format-PmpConfigValue $s ([string]$Changes[$ln])
+        $old = $doc.Lines[[int]$ln]
+        if ($old -notmatch '^(\s*"?[^"=]+?"?\s*=\s*)') { throw "Line $([int]$ln + 1) of $Path changed on disk; reload and try again." }
+        $doc.Lines[[int]$ln] = $Matches[1] + $new
+    }
+    $bk = Backup-PmpConfigFile $Path
+    $nl = if ($doc.Crlf) { "`r`n" } else { "`n" }
+    [IO.File]::WriteAllText($Path, ($doc.Lines -join $nl), (New-Object Text.UTF8Encoding($false)))
+    return $bk
+}
+
+function Backup-PmpConfigFile([string]$Path) {
+    $dir = Get-PmpConfigBackupDir
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $bk = Join-Path $dir ("{0}.{1}.bak" -f [IO.Path]::GetFileName($Path), (Get-Date).ToString('yyyyMMdd-HHmmss'))
+    Copy-Item -LiteralPath $Path -Destination $bk -Force
+    # keep the last 10 backups of each file
+    Get-ChildItem -LiteralPath $dir -Filter ([IO.Path]::GetFileName($Path) + '.*.bak') | Sort-Object Name -Descending | Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue
+    return $bk
+}
+
+function Save-PmpConfigText([string]$Path, [string]$Text) {
+    if ($Path -match '(?i)\.json$') { try { [void](ConvertFrom-Json $Text) } catch { throw "This is not valid JSON, so it was not saved: $($_.Exception.Message)" } }
+    $bk = Backup-PmpConfigFile $Path
+    [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
+    return $bk
+}
+
+# ---------------------------------------------------------------- program updates (GitHub releases)
+#
+# Off until the repository's releases are public: a private repository answers 404 without a GitHub login, and this
+# app never asks for one. To switch it on, set PmpAppUpdateEnabled to $true. The check only reads the latest release
+# (GitHub allows 60 such requests an hour per connection); the app checks at most once a day and never downloads or
+# replaces itself - it links to the release page.
+$script:PmpAppUpdateEnabled = $false
+$script:PmpAppRepo          = 'ProtonicCobra/PrecinctModPicker'
+
+# @{ Available; Latest; Url; Message }
+function Get-PmpAppUpdate {
+    $r = @{ Available = $false; Latest = ''; Url = "https://github.com/$($script:PmpAppRepo)/releases"; Message = '' }
+    if (-not $script:PmpAppUpdateEnabled) {
+        $r.Message = 'Update checks for the program are not available yet (the releases are not public). You are on version ' + $script:PmpAppVersion + '.'
+        return $r
+    }
+    try {
+        $req = [Net.HttpWebRequest]::Create("https://api.github.com/repos/$($script:PmpAppRepo)/releases/latest")
+        $req.UserAgent = $script:PmpUserAgent; $req.Accept = 'application/vnd.github+json'; $req.Timeout = 15000
+        $resp = $req.GetResponse()
+        try { $j = ConvertFrom-Json (New-Object IO.StreamReader($resp.GetResponseStream())).ReadToEnd() } finally { $resp.Close() }
+    } catch {
+        $code = 0; $we = $_.Exception; while ($we -and -not ($we -is [Net.WebException])) { $we = $we.InnerException }
+        if ($we -and $we.Response) { $code = [int]$we.Response.StatusCode }
+        $r.Message = if ($code -eq 404) { 'No published release was found (the repository may be private).' } elseif ($code -eq 403 -or $code -eq 429) { 'GitHub asked to slow down; try again later.' } else { "Could not reach GitHub: $($_.Exception.Message)" }
+        return $r
+    }
+    $r.Latest = ([string]$j.tag_name) -replace '^v', ''
+    if ($j.html_url) { $r.Url = [string]$j.html_url }
+    $r.Available = ($script:PmpAppVersion -notlike '*dev*') -and (Compare-PmpVersion $r.Latest $script:PmpAppVersion) -gt 0
+    $r.Message = if ($r.Available) { "Version $($r.Latest) is available (you have $($script:PmpAppVersion))." } else { "You have the latest version ($($script:PmpAppVersion))." }
+    return $r
 }
 
 # ---------------------------------------------------------------- mod loaders

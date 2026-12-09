@@ -392,6 +392,11 @@ function Set-Theme([string]$Name) {
     Set-WindowTheme $script:Form
     Update-TabStrip
     Update-GameLabel
+    if ($script:OpenMenu) {
+        $script:OpenMenu.BackColor = $script:Pal.Surface; $script:OpenMenu.ForeColor = $script:Pal.Text
+        $script:OpenMenu.ShowImageMargin = $false
+        foreach ($mi in $script:OpenMenu.Items) { $mi.BackColor = $script:Pal.Surface; $mi.ForeColor = $script:Pal.Text }
+    }
     $script:Form.ResumeLayout()
     # repopulate: item colors depend on the theme, and toggling ShowGroups hides existing items
     $selFile = Get-SelectedFile
@@ -445,6 +450,7 @@ function Import-ModList([switch]$Force) {
         $msg = "Loaded $($r.Mods.Count) mods via $($r.Source)."
         if ($r.Warning) { $msg += "  ($($r.Warning))" }
         Set-Status $msg
+        Invoke-UpdateCheck
     }
 }
 
@@ -540,13 +546,18 @@ function Update-FileList {
 function Start-NexusInstall {
     $m = $script:CurrentMod; $f = Get-SelectedFile
     if (-not $m -or -not $f) { [void](Show-Msg 'Select a mod and one of its files first.'); return }
+    Start-NexusFileInstall $m.ModId $f @{ Name = $m.Name; Version = $f.Version; ModId = $m.ModId; FileId = $f.FileId; FileTitle = $f.Name }
+}
+
+# Premium: download now. Free: open the file's page; the nxm:// link from 'Mod Manager Download' finishes the install.
+function Start-NexusFileInstall([int]$ModId, $File, [hashtable]$Info) {
     if (-not (Assert-GameFolder)) { return }
     $key = Get-ApiKeyOrAsk
     if (-not $key) { return }
     if ($script:Config.IsPremium) {
-        Invoke-Busy "Requesting download link for $($f.Name)..." {
-            $uri = Get-NexusDownloadUri $m.ModId $f.FileId $key
-            Install-FromUri $uri @{ Name = $m.Name; Version = $f.Version; ModId = $m.ModId; FileId = $f.FileId; FileTitle = $f.Name }
+        Invoke-Busy "Requesting download link for $($File.Name)..." {
+            $uri = Get-NexusDownloadUri $ModId $File.FileId $key
+            Install-FromUri $uri $Info
         }
         return
     }
@@ -555,9 +566,9 @@ function Start-NexusInstall {
             "and use 'Install from file...' on the Installed tab."))
         return
     }
-    $script:Pending = @{ ModId = $m.ModId; FileId = $f.FileId; Name = $m.Name; Version = $f.Version; FileTitle = $f.Name }
-    Start-Process (Get-NexusFilePageUrl $m.ModId $f.FileId)
-    Set-Status "Waiting for Nexus: click 'Slow download' (Mod Manager Download) in your browser for $($f.Name)..."
+    $script:Pending = $Info.Clone()
+    Start-Process (Get-NexusFilePageUrl $ModId $File.FileId)
+    Set-Status "Waiting for Nexus: click 'Slow download' (Mod Manager Download) in your browser for $($File.Name)..."
 }
 
 function Install-FromUri([string]$Uri, [hashtable]$Info) {
@@ -700,7 +711,9 @@ function Show-InstallPreview([string]$Archive, [hashtable]$Info) {
         $name = Show-PreviewDialog $plan $Info
         if (-not $name) { Set-Status 'Install cancelled.'; return }
         $Info.Name = $name
-        if ($Info.ModId) {
+        if ($Info.Replaces) {
+            # an update: the old version is removed after the new one is in (below), so a failed install keeps it
+        } elseif ($Info.ModId) {
             $man = Get-PmpManifest
             $old = @($man | Where-Object { $_.ModId -eq $Info.ModId })
             if ($old.Count) {
@@ -711,13 +724,359 @@ function Show-InstallPreview([string]$Archive, [hashtable]$Info) {
             }
         }
         $e = Install-PmpMod $script:Config.GamePath $plan $Info
+        if ($Info.Replaces) {
+            # files both versions share stay (now the new copy); files only the old version had are removed,
+            # and what the old version had backed up is handed to the new one
+            foreach ($oid in @($Info.Replaces)) {
+                $curMan = Get-PmpManifest
+                if ($curMan | Where-Object { $_.Id -eq $oid }) { [void](Uninstall-PmpMod $script:Config.GamePath $oid) }
+                $script:ModUpdates.Remove([string]$oid)
+            }
+            $curMan = Get-PmpManifest
+            $e = $curMan | Where-Object { $_.Id -eq $e.Id } | Select-Object -First 1
+        }
+        if ($Info.KeepDisabled) { [void](Set-PmpModEnabled $script:Config.GamePath $e.Id $false) }
         Update-InstalledList
         Select-Tab 'Installed'
-        Set-Status "Installed $($e.Name): $(@($e.Files).Count) file(s), $(@($e.Backups).Count) backed up."
+        $verb = if ($Info.Replaces) { 'Updated' } else { 'Installed' }
+        $note = if ($Info.KeepDisabled) { ' It stays disabled, as before.' } else { '' }
+        Set-Status "$verb $($e.Name): $(@($e.Files).Count) file(s), $(@($e.Backups).Count) backed up.$note"
     } finally {
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     }
     if ($e) { Invoke-PostInstallChecks $e }
+}
+
+# ---------------------------------------------------------------- mod updates
+
+$script:ModUpdates = @{}
+
+function Get-UpdateText($Entry, $U) {
+    if (-not [int]$Entry.ModId) { return '' }
+    if (-not $U) { return '' }
+    switch ($U.State) {
+        'Update'     { if ($U.File -and $U.File.Version) { return "v$($U.File.Version) available" } elseif ($U.NexusVersion) { return "v$($U.NexusVersion) available" } else { return 'available' } }
+        'Current'    { return 'up to date' }
+        'NotChecked' { return '?' }
+        default      { return '-' }
+    }
+}
+
+# Compares installed mods with the saved Nexus mod list (and, for mods that changed, their file lists).
+# Runs after the mod list loads (when turned on in Settings) and from 'Check for updates'.
+function Invoke-UpdateCheck([switch]$Manual) {
+    if (-not $Manual -and -not $script:Config.CheckModUpdates) { return }
+    $man = Get-PmpManifest
+    if (-not @($man | Where-Object { [int]$_.ModId }).Count) {
+        $script:ModUpdates = @{}
+        if ($Manual) { Set-Status 'No installed mods came from Nexus, so there is nothing to check.' }
+        return
+    }
+    # loading the list runs the check itself when it is turned on
+    if ($Manual -and -not $script:AllMods.Count) { Import-ModList; if ($script:Config.CheckModUpdates) { return } }
+    $run = {
+        $script:ModUpdates = Get-PmpModUpdates $man $script:AllMods (Get-PmpApiKey)
+        $n = @($script:ModUpdates.Values | Where-Object { $_.State -eq 'Update' }).Count
+        $later = @($script:ModUpdates.Values | Where-Object { $_.State -eq 'NotChecked' }).Count
+        $msg = if ($n) { "$n mod update(s) available - see the Installed tab." } else { 'All installed Nexus mods are up to date.' }
+        if ($later) { $msg += " $later not checked yet (to go easy on the Nexus API); check again later." }
+        Update-InstalledList
+        if ($Manual -or $n) { Set-Status $msg }
+    }
+    if ($Manual) { Invoke-Busy 'Checking installed mods for updates...' $run } else { & $run }
+}
+
+# Installs the newer file of the selected mod. The old version is removed first and a disabled mod stays disabled.
+function Invoke-ModUpdate {
+    $e = Get-SelectedInstalled; if (-not $e) { return }
+    $u = $script:ModUpdates[[string]$e.Id]
+    if (-not $u -or $u.State -ne 'Update') { return }
+    if (-not $u.File) {
+        # Nexus lists a newer version but no file matched: let the user pick on the Browse tab
+        Select-BrowseMod ([int]$e.ModId)
+        Set-Status "Pick the new file of $($e.Name) and click Install. The old version is replaced."
+        return
+    }
+    $m = $script:AllMods | Where-Object { $_.ModId -eq [int]$e.ModId } | Select-Object -First 1
+    $name = [string]$e.Name
+    Start-NexusFileInstall ([int]$e.ModId) $u.File @{ Name = $name; Version = $u.File.Version; ModId = [int]$e.ModId; FileId = $u.File.FileId; FileTitle = $u.File.Name
+        Replaces = @([string]$e.Id); KeepDisabled = (-not $e.Enabled); ModName = $(if ($m) { $m.Name } else { $name }) }
+}
+
+# Program update: by hand from Settings, or once a day at startup. Off (placeholder) while the releases are not public.
+function Invoke-AppUpdateCheck([switch]$Manual) {
+    if (-not $Manual) {
+        if (-not $script:PmpAppUpdateEnabled -or -not $script:Config.CheckAppUpdates) { return }
+        if (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$script:Config.AppUpdateCheckedAt) -lt 86400) { return }
+    }
+    $r = Get-PmpAppUpdate
+    if ($script:PmpAppUpdateEnabled) { $script:Config.AppUpdateCheckedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); Save-PmpConfig $script:Config }
+    if ($script:Set -and $script:Set.AppStatus) { $script:Set.AppStatus.Text = $r.Message; if ($r.Url) { $script:Set.AppPage.Tag = $r.Url } }
+    if ($r.Available) {
+        if ((Show-Msg "$($r.Message)`n`nOpen the release page to download it?" 'Information' 'YesNo') -eq 'Yes') { Start-Process $r.Url }
+    } elseif ($Manual) { Set-Status $r.Message }
+}
+
+# ---------------------------------------------------------------- Refresh install folder (mods installed by hand)
+
+function Invoke-RefreshInstallFolder {
+    if (-not (Assert-GameFolder)) { return }
+    $r = Find-PmpUntrackedMods $script:Config.GamePath $script:AllMods
+    if (-not $r.Found.Count -and -not $r.Missing.Count) {
+        Update-InstalledList
+        Set-Status 'The installed list matches the game folder: no mods installed by hand, nothing missing.'
+        if (-not $script:TestMode) { [void](Show-Msg 'Every mod in the game folder is already in the list, and nothing in the list is missing.') }
+        return
+    }
+    $dlg = New-Dialog 'Refresh install folder' 900 600
+    $t = New-Table 1 @('auto', '*', 'auto', '150', '42')
+    $intro = New-Note ("Mods found in the loader folders ($($script:PmpScanDirs -join ', ')) that are not in the list yet. " +
+        'Ticked ones are added; nothing in the game folder is changed. A mod matched to Nexus gets update checks and requirements. ' +
+        'Its settings in UserData are not included.') 860
+    $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; CheckBoxes = $true; FullRowSelect = $true; GridLines = $true; Tag = 'grid' }
+    Add-Columns $lv @('Mod', 220, 'Version', 90, 'Loader', 95, 'Found in', 130, 'Files', 50, 'Nexus match', 240)
+    foreach ($f in $r.Found) {
+        $it = New-Object Windows.Forms.ListViewItem([string]$f.Name)
+        foreach ($v in @($f.Version, $f.Loader, $f.Where, [string]@($f.Files).Count, $(if ($f.Match) { "#$($f.Match.ModId) $($f.Match.Name)" } else { '-' }))) { [void]$it.SubItems.Add([string]$v) }
+        if (-not $f.Enabled) { $it.ForeColor = [Drawing.Color]::Gray; $it.SubItems[0].Text += ' (disabled)' }
+        $it.Checked = $true; $it.Tag = $f
+        [void]$lv.Items.Add($it)
+    }
+    $missNote = New-Note ("In the list, but none of their files are in the game folder any more (deleted by hand?). " +
+        'Ticked ones are removed from the list; files they had replaced are put back from the backups.') 860
+    $mv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; CheckBoxes = $true; FullRowSelect = $true; GridLines = $true; Tag = 'grid' }
+    Add-Columns $mv @('Mod', 300, 'Version', 90, 'Files', 60, 'Installed', 140)
+    foreach ($e in $r.Missing) {
+        $it = New-Object Windows.Forms.ListViewItem([string]$e.Name)
+        foreach ($v in @($e.Version, [string]@($e.Files).Count, $e.InstalledAt)) { [void]$it.SubItems.Add([string]$v) }
+        $it.Tag = $e
+        [void]$mv.Items.Add($it)
+    }
+    if (-not $r.Found.Count) { $intro.Text = 'No mods installed by hand were found.' }
+    if (-not $r.Missing.Count) { $missNote.Text = 'Nothing in the list is missing from the game folder.' }
+    $flow = New-Flow; $flow.FlowDirection = 'RightToLeft'
+    $cancel = New-Button 'Cancel' 90; $cancel.DialogResult = 'Cancel'
+    $ok = New-Button 'Apply' 90; $ok.DialogResult = 'OK'
+    $flow.Controls.AddRange(@($cancel, $ok))
+    $t.Controls.Add($intro, 0, 0); $t.Controls.Add($lv, 0, 1); $t.Controls.Add($missNote, 0, 2); $t.Controls.Add($mv, 0, 3); $t.Controls.Add($flow, 0, 4)
+    $t.Padding = New-Object Windows.Forms.Padding(10, 6, 10, 0)
+    $dlg.Controls.Add($t)
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+    Set-WindowTheme $dlg
+    if ($script:TestMode) {
+        Write-TestLog "refresh install folder: found $($r.Found.Count) ($((@($r.Found | ForEach-Object { $_.Name })) -join ', ')), missing $($r.Missing.Count)"
+        $dlg.Show($script:Form); Save-Shot $dlg "refresh-$($script:ThemeName)"; $dlg.Close(); $dlg.Dispose(); return
+    }
+    $res = $dlg.ShowDialog($script:Form)
+    $add = @($lv.CheckedItems | ForEach-Object { $_.Tag })
+    $drop = @($mv.CheckedItems | ForEach-Object { $_.Tag })
+    $dlg.Dispose()
+    if ($res -ne 'OK') { return }
+    $added = @(); $dropped = 0
+    try {
+        if ($add.Count) { $added = @(Add-PmpFoundMods $add) }
+        foreach ($e in $drop) { [void](Uninstall-PmpMod $script:Config.GamePath $e.Id); $dropped++ }
+    } catch { Show-Error $_ }
+    Update-InstalledList
+    $msg = "Added $($added.Count) mod(s) installed by hand"
+    if ($dropped) { $msg += ", removed $dropped missing mod(s) from the list" }
+    Set-Status "$msg."
+    if (@($added | Where-Object { [int]$_.ModId }).Count) { Invoke-UpdateCheck }
+}
+
+# ---------------------------------------------------------------- Mod settings (config editor)
+
+# Pages: one per MelonLoader category, one per BepInEx config file, one per other UserData config file.
+function Get-ConfigPages {
+    $pages = New-Object System.Collections.ArrayList
+    foreach ($f in (Get-PmpConfigFiles $script:Config.GamePath)) {
+        if ($f.Kind -eq 'Text') { [void]$pages.Add(@{ File = $f; Section = $null; Title = "$($f.Title)   (file)" }); continue }
+        $settings = $null
+        try { $settings = Read-PmpConfigSettings $f.Path $f.Kind } catch { [void]$pages.Add(@{ File = @{ Kind = 'Text'; Path = $f.Path; Rel = $f.Rel; Title = $f.Title }; Section = $null; Title = "$($f.Title)   (file)" }); continue }
+        if ($f.Kind -eq 'Melon') {
+            foreach ($sec in @($settings | ForEach-Object { $_.Section } | Select-Object -Unique)) {
+                if ($sec -in @('MelonLoader', 'Loader')) { $t = "$sec   (MelonLoader itself)" } else { $t = "$sec   (MelonLoader)" }
+                [void]$pages.Add(@{ File = $f; Section = $sec; Title = $t })
+            }
+        } else {
+            [void]$pages.Add(@{ File = $f; Section = $null; Title = "$($f.Title)   (BepInEx)" })
+        }
+    }
+    return , $pages
+}
+
+function Get-ConfigChanges {
+    $c = $script:Cfg; $out = @{}
+    if (-not $c -or -not $c.Page -or $c.Page.File.Kind -eq 'Text') { return $out }
+    foreach ($ln in $c.Controls.Keys) {
+        $ctl = $c.Controls[$ln]
+        $v = if ($ctl -is [Windows.Forms.CheckBox]) { $(if ($ctl.Checked) { 'true' } else { 'false' }) } else { [string]$ctl.Text }
+        if ($v -cne [string]$c.Original[$ln]) { $out[$ln] = $v }
+    }
+    return $out
+}
+
+function Test-ConfigDirty {
+    $c = $script:Cfg
+    if (-not $c -or -not $c.Page) { return $false }
+    if ($c.Page.File.Kind -eq 'Text') { return ($c.TextBox -and $c.TextBox.Text -cne $c.OriginalText) }
+    return ((Get-ConfigChanges).Count -gt 0)
+}
+
+# Save, discard or stay when leaving a page with unsaved changes. Returns $false to stay.
+function Confirm-ConfigLeave {
+    if (-not (Test-ConfigDirty)) { return $true }
+    $a = Show-Msg "Save the changes to '$($script:Cfg.Page.Title.Trim())'?" 'Question' 'YesNoCancel'
+    if ($a -eq 'Cancel') { return $false }
+    if ($a -eq 'Yes') { return (Save-ConfigPage) }
+    return $true
+}
+
+function New-ConfigSettingRow($S) {
+    $row = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $false; Margin = (New-Object Windows.Forms.Padding(0, 6, 0, 0)) }
+    $name = New-Ctl Label @{ Text = $S.Key; AutoSize = $false; Width = 240; Height = 24; TextAlign = 'MiddleLeft'; AutoEllipsis = $true
+        Font = (New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)) }
+    switch ($S.Type) {
+        'Bool' { $ctl = New-Ctl CheckBox @{ Checked = ($S.Value -match '^(?i)true$'); Text = ''; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(3, 5, 3, 3)) } }
+        'Enum' {
+            $ctl = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 260 }
+            $ctl.Items.AddRange([object[]]@($S.Allowed))
+            if ($ctl.Items -notcontains $S.Value) { [void]$ctl.Items.Add($S.Value) }
+            $ctl.SelectedItem = $S.Value
+        }
+        default { $ctl = New-Ctl TextBox @{ Text = $S.Value; Width = $(if ($S.Type -in @('Int', 'Float')) { 140 } else { 380 }) } }
+    }
+    $row.Controls.AddRange(@($name, $ctl))
+    if ($S.Type -in @('Int', 'Float') -and $S.Min) { $row.Controls.Add((New-Note "$($S.Min) to $($S.Max)" 160)) }
+    if ($null -ne $S.Default -and $S.Default -ne '') {
+        $def = New-Button 'Default'
+        $def.Tag = @{ Ctl = $ctl; Value = [string]$S.Default }
+        $def.Add_Click({ $t = $this.Tag; if ($t.Ctl -is [Windows.Forms.CheckBox]) { $t.Ctl.Checked = ($t.Value -match '^(?i)true$') } else { $t.Ctl.Text = $t.Value } })
+        $row.Controls.Add($def)
+    }
+    $tip = "$($S.Key)" + $(if ($S.Default) { "`nDefault: $($S.Default)" } else { '' })
+    $script:Cfg.Tip.SetToolTip($name, $tip)
+    return @{ Row = $row; Control = $ctl }
+}
+
+function Show-ConfigPage($Page) {
+    $c = $script:Cfg
+    $c.Page = $Page; $c.Controls = @{}; $c.Original = @{}; $c.TextBox = $null
+    $panel = $c.Panel
+    $panel.SuspendLayout()
+    foreach ($old in @($panel.Controls)) { $old.Dispose() }
+    $panel.Controls.Clear()
+    $f = $Page.File
+    $c.PathLabel.Text = "$($f.Rel)" + $(if ($Page.Section) { "   [$($Page.Section)]" } else { '' })
+    if ($f.Kind -eq 'Text') {
+        $tb = New-Ctl TextBox @{ Multiline = $true; ScrollBars = 'Both'; WordWrap = $false; AcceptsTab = $true; Font = (New-Object Drawing.Font('Consolas', 9.5))
+            Width = [Math]::Max(400, $panel.ClientSize.Width - 30); Height = [Math]::Max(300, $panel.ClientSize.Height - 20) }
+        $tb.Text = ConvertTo-CrLf ([IO.File]::ReadAllText($f.Path))
+        $c.TextBox = $tb; $c.OriginalText = $tb.Text
+        $panel.Controls.Add($tb)
+    } else {
+        $settings = Read-PmpConfigSettings $f.Path $f.Kind
+        $c.Settings = $settings
+        $shown = @($settings | Where-Object { -not $Page.Section -or $_.Section -eq $Page.Section })
+        $lastSec = $null
+        foreach ($s in $shown) {
+            if (-not $Page.Section -and $s.Section -ne $lastSec) { $panel.Controls.Add((New-Header $s.Section)); $lastSec = $s.Section }
+            $r = New-ConfigSettingRow $s
+            $panel.Controls.Add($r.Row)
+            if ($s.Description) { $panel.Controls.Add((New-Note $s.Description 640)) }
+            $c.Controls[[string]$s.Line] = $r.Control
+            $c.Original[[string]$s.Line] = if ($s.Type -eq 'Bool') { $(if ($s.Value -match '^(?i)true$') { 'true' } else { 'false' }) } else { [string]$s.Value }
+        }
+        if (-not $shown.Count) { $panel.Controls.Add((New-Note 'This file has no settings yet.')) }
+    }
+    Set-ControlTheme $panel
+    $panel.ResumeLayout()
+    $panel.AutoScrollPosition = New-Object Drawing.Point(0, 0)
+}
+
+# Returns $true when saved (or nothing to save).
+function Save-ConfigPage {
+    $c = $script:Cfg
+    if (-not $c.Page) { return $true }
+    if (-not (Test-ConfigDirty)) { Set-Status 'No changes to save.'; return $true }
+    if (Test-PmpGameRunning) {
+        $a = Show-Msg ("The Precinct is running. MelonLoader and BepInEx write their settings files back when the game closes, " +
+            "which would undo these changes.`n`nClose the game first, then save. Save anyway?") 'Warning' 'YesNo'
+        if ($a -ne 'Yes') { return $false }
+    }
+    try {
+        $f = $c.Page.File
+        if ($f.Kind -eq 'Text') { $bk = Save-PmpConfigText $f.Path ($c.TextBox.Text -replace "`r`n", "`n") }
+        else { $bk = Save-PmpConfigSettings $f.Path $c.Settings (Get-ConfigChanges) }
+        Set-Status "Saved $($f.Rel). The old file was backed up to $bk"
+        Show-ConfigPage $c.Page
+        return $true
+    } catch { Show-Error $_; return $false }
+}
+
+# Focus: a mod name; the first page whose name matches it is opened.
+function Show-ModConfigDialog([string]$Focus) {
+    if (-not $script:TestMode -and -not (Assert-GameFolder)) { return }
+    $dlg = New-Dialog 'Mod settings' 1040 700
+    $script:Cfg = @{ Page = $null; Tip = (New-Object Windows.Forms.ToolTip) }
+    $c = $script:Cfg
+    $split = New-Ctl SplitContainer @{ Dock = 'Fill'; FixedPanel = 'Panel1'; SplitterWidth = 6 }
+    $left = New-Table 1 @('auto', '*')
+    $left.Controls.Add((New-Note 'Settings found in the game folder. A mod only has some after it ran once.' 290), 0, 0)
+    $c.List = New-Ctl ListBox @{ Dock = 'Fill'; IntegralHeight = $false; BorderStyle = 'FixedSingle' }
+    $left.Controls.Add($c.List, 0, 1)
+    $split.Panel1.Controls.Add($left)
+    $right = New-Table 1 @('auto', 'auto', '*', '42')
+    $c.PathLabel = New-Ctl Label @{ AutoSize = $true; Font = (New-Object Drawing.Font('Segoe UI', 10, [Drawing.FontStyle]::Bold)); Margin = (New-Object Windows.Forms.Padding(3, 4, 3, 2)) }
+    $c.Warn = New-Note '' 700
+    $c.Panel = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; FlowDirection = 'TopDown'; WrapContents = $false; AutoScroll = $true; Padding = (New-Object Windows.Forms.Padding(6, 0, 6, 6)) }
+    $bar = New-Flow
+    $save = New-Button 'Save' 90; $reload = New-Button 'Undo changes'; $openFile = New-Button 'Open file'; $openBk = New-Button 'Open backups'
+    $close = New-Button 'Close' 90; $close.DialogResult = 'Cancel'
+    $bar.Controls.AddRange(@($save, $reload, $openFile, $openBk, $close))
+    $right.Controls.Add($c.PathLabel, 0, 0); $right.Controls.Add($c.Warn, 0, 1); $right.Controls.Add($c.Panel, 0, 2); $right.Controls.Add($bar, 0, 3)
+    $split.Panel2.Controls.Add($right)
+    $dlg.Controls.Add($split)
+    $dlg.CancelButton = $close
+    $c.Warn.Text = 'Settings are read when the game starts. Close The Precinct before saving: the loaders write these files back when it closes.'
+
+    $c.Pages = Get-ConfigPages
+    foreach ($p in $c.Pages) { [void]$c.List.Items.Add($p.Title) }
+    if (-not $c.Pages.Count) {
+        $c.PathLabel.Text = 'No mod settings found'
+        $c.Panel.Controls.Add((New-Note ("Nothing in UserData\MelonPreferences.cfg, BepInEx\config or UserData yet. Mods create their settings " +
+            'the first time the game runs with them installed: start The Precinct once, close it, then come back here.') 640))
+        foreach ($b in @($save, $reload, $openFile)) { $b.Enabled = $false }
+    }
+    $c.List.Add_SelectedIndexChanged({
+        $c = $script:Cfg
+        $i = $c.List.SelectedIndex
+        if ($i -lt 0 -or ($c.Page -and $c.Pages[$i] -eq $c.Page)) { return }
+        if (-not (Confirm-ConfigLeave)) { $c.List.SelectedIndex = [array]::IndexOf(@($c.Pages), $c.Page); return }
+        try { Show-ConfigPage $c.Pages[$i] } catch { Show-Error $_ }
+    })
+    $save.Add_Click({ [void](Save-ConfigPage) })
+    $reload.Add_Click({ if ($script:Cfg.Page) { Show-ConfigPage $script:Cfg.Page; Set-Status 'Changes undone (the file was read again).' } })
+    $openFile.Add_Click({ if ($script:Cfg.Page) { Start-Process notepad.exe $script:Cfg.Page.File.Path } })
+    $openBk.Add_Click({ $d = Get-PmpConfigBackupDir; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe $d })
+    $dlg.Add_FormClosing({ param($s, $e) if (-not (Confirm-ConfigLeave)) { $e.Cancel = $true } })
+    $c.Split = $split
+    $dlg.Add_Shown({ try { $script:Cfg.Split.SplitterDistance = 300 } catch { } })
+
+    if ($c.Pages.Count) {
+        $idx = 0
+        if ($Focus) {
+            $fk = Get-PmpNameKey $Focus
+            for ($i = 0; $i -lt $c.Pages.Count; $i++) {
+                $pk = Get-PmpNameKey $(if ($c.Pages[$i].Section) { $c.Pages[$i].Section } else { [IO.Path]::GetFileNameWithoutExtension($c.Pages[$i].File.Path) })
+                if ($fk -and $pk -and ($pk.Contains($fk) -or $fk.Contains($pk))) { $idx = $i; break }
+            }
+        }
+        $c.List.SelectedIndex = $idx
+    }
+    if ($script:TestMode) { Write-TestLog "mod settings: $($c.Pages.Count) page(s): $(@($c.Pages | ForEach-Object { $_.Title.Trim() }) -join '; ')" }
+    [void](Show-DialogOrShot $dlg 'modsettings')
+    $script:Cfg = $null
 }
 
 # ---------------------------------------------------------------- Installed tab
@@ -731,6 +1090,8 @@ function Update-InstalledList {
     foreach ($e in (Get-PmpManifest)) {
         $it = New-Object Windows.Forms.ListViewItem([string]$e.Name)
         [void]$it.SubItems.Add([string]$e.Version)
+        $u = $script:ModUpdates[[string]$e.Id]
+        [void]$it.SubItems.Add((Get-UpdateText $e $u))
         $dlls = Get-PmpDllCount $e
         $status = if ($dlls -eq 0) { 'Active (no DLLs)' } elseif ($e.Enabled) { 'Enabled' } else { 'Disabled' }
         [void]$it.SubItems.Add($status)
@@ -740,12 +1101,14 @@ function Update-InstalledList {
         [void]$it.SubItems.Add($(if ($e.ModId) { "#$($e.ModId)" } else { 'manual' }))
         [void]$it.SubItems.Add([string]$e.InstalledAt)
         if (-not $e.Enabled) { $it.ForeColor = [Drawing.Color]::Gray }
+        if ($u -and $u.State -eq 'Update') { $it.ForeColor = [Drawing.Color]::FromArgb(224, 128, 0); $it.Font = New-Object Drawing.Font($lv.Font, [Drawing.FontStyle]::Bold) }
         $it.Tag = $e
         [void]$lv.Items.Add($it)
         if ($sel -and $sel.Id -eq $e.Id) { $it.Selected = $true }
     }
     $lv.EndUpdate()
-    $script:TabButtons['Installed'].Text = "Installed ($($lv.Items.Count))"
+    $nUpd = @($script:ModUpdates.Values | Where-Object { $_.State -eq 'Update' }).Count
+    $script:TabButtons['Installed'].Text = "Installed ($($lv.Items.Count))" + $(if ($nUpd) { " - $nUpd update(s)" } else { '' })
     Update-InstalledDetails
 }
 
@@ -753,10 +1116,15 @@ function Update-InstalledDetails {
     $e = Get-SelectedInstalled
     $script:ToggleButton.Enabled = [bool]$e
     $script:UninstallButton.Enabled = [bool]$e
+    $u = if ($e) { $script:ModUpdates[[string]$e.Id] } else { $null }
+    $script:UpdateButton.Enabled = [bool]($u -and $u.State -eq 'Update')
     if (-not $e) { $script:InstFiles.Text = ''; $script:ToggleButton.Text = 'Disable'; return }
     $script:ToggleButton.Text = if ($e.Enabled) { 'Disable' } else { 'Enable' }
     $g = $script:Config.GamePath
-    $lines = @("Installed from: $($e.FileName)", '')
+    $lines = @("Installed from: $($e.FileName)")
+    if ($u -and $u.Note) { $lines += "Update check: $($u.Note)" }
+    elseif ($u -and $u.State -eq 'Current') { $lines += "Update check: up to date (Nexus: v$($u.NexusVersion))" }
+    $lines += ''
     foreach ($f in @($e.Files)) {
         $p = Join-Path $g $f
         $state = if (Test-Path -LiteralPath $p) { '' } elseif (Test-Path -LiteralPath "$p.disabled") { '   [disabled]' } else { '   [missing]' }
@@ -939,6 +1307,21 @@ function Show-SettingsDialog {
     $items += New-Note ('Nexus allows 20,000 requests a day per account, then 500 an hour. To stay far below that, lists are saved and reused ' +
         '(mods 15 minutes, files 30 minutes, requirements 1 hour), Refresh works at most once a minute, the API key is checked once a day, ' +
         'and requirement checks ask about 20 mods per request. If Nexus ever says to slow down, the app waits until it may ask again and shows saved data meanwhile.')
+    $items += New-Header 'Updates'
+    $s.ModUpd = New-Ctl CheckBox @{ Text = 'Check installed mods for updates when the mod list loads'; AutoSize = $true; Checked = [bool]$script:Config.CheckModUpdates; Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
+    $items += $s.ModUpd
+    $items += New-Note ("Like Nexus, a mod counts as out of date when Nexus lists a newer version or a newer file was uploaded after you installed it. " +
+        'This uses the saved mod list, and asks Nexus only about mods that changed (at most 10 per check).')
+    $s.AppUpd = New-Ctl CheckBox @{ Text = 'Check for new versions of Precinct Mod Picker once a day'; AutoSize = $true; Checked = [bool]$script:Config.CheckAppUpdates; Margin = (New-Object Windows.Forms.Padding(0, 6, 0, 2)) }
+    $f3 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $false; Margin = (New-Object Windows.Forms.Padding(0)) }
+    $appCheck = New-Button 'Check for program update'
+    $s.AppPage = New-Link 'Releases page' "https://github.com/$($script:PmpAppRepo)/releases"
+    $s.AppPage.Margin = New-Object Windows.Forms.Padding(8, 8, 0, 0)
+    $f3.Controls.AddRange(@($appCheck, $s.AppPage))
+    $s.AppStatus = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(580, 0)); Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
+    $s.AppStatus.Text = if ($script:PmpAppUpdateEnabled) { "You have version $($script:PmpAppVersion)." } else { "You have version $($script:PmpAppVersion). Program update checks are not available yet." }
+    $items += @($s.AppUpd, $f3, $s.AppStatus)
+    $items += New-Note 'The app never downloads or replaces itself: when a new version is out it shows a link to the release page.'
     $items += New-Header 'About'
     $items += New-Ctl Label @{ AutoSize = $true; Text = "Precinct Mod Picker $($script:PmpAppVersion)"; Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
     $items += New-Note 'Not affiliated with Nexus Mods, MelonLoader, BepInEx or the developers of The Precinct.'
@@ -958,6 +1341,10 @@ function Show-SettingsDialog {
     $s.Unregister.Add_Click({ Invoke-HandlerUnregister; Update-SettingsView })
     $s.Portable.Add_CheckedChanged({ Invoke-PortableToggle })
     $openData.Add_Click({ Initialize-PmpData; Start-Process explorer.exe $script:PmpDataDir })
+    $s.ModUpd.Add_CheckedChanged({ $script:Config.CheckModUpdates = $script:Set.ModUpd.Checked; Save-PmpConfig $script:Config })
+    $s.AppUpd.Add_CheckedChanged({ $script:Config.CheckAppUpdates = $script:Set.AppUpd.Checked; Save-PmpConfig $script:Config })
+    $appCheck.Add_Click({ Invoke-AppUpdateCheck -Manual })
+    $s.AppUpd.Enabled = $script:PmpAppUpdateEnabled
 
     [void](Show-DialogOrShot $dlg 'settings')
     $script:Set = $null
@@ -1195,7 +1582,8 @@ function Show-RequirementsDialog($Mods, [string]$Title = 'Requirements') {
 }
 
 function Invoke-RequirementsForInstalled {
-    $mods = @(Get-PmpManifest | Where-Object { [int]$_.ModId -gt 0 } | Group-Object { [int]$_.ModId } | ForEach-Object { $e = $_.Group[-1]; [pscustomobject]@{ ModId = [int]$e.ModId; Name = $e.Name } })
+    $man = Get-PmpManifest
+    $mods = @($man | Where-Object { [int]$_.ModId -gt 0 } | Group-Object { [int]$_.ModId } | ForEach-Object { $e = $_.Group[-1]; [pscustomobject]@{ ModId = [int]$e.ModId; Name = $e.Name } })
     if (-not $mods.Count) { [void](Show-Msg 'None of the installed mods came from Nexus (or their Nexus ID is unknown), so there is nothing to look up.'); return }
     Show-RequirementsDialog $mods "Requirements of $($mods.Count) installed mod(s)"
 }
@@ -1349,20 +1737,25 @@ $bt.Controls.Add($sf, 0, 0); $bt.Controls.Add($split, 0, 1)
 $browseTab.Controls.Add($bt)
 
 # --- Installed tab
-$it = New-Table 1 @('40', '*', '24', '180')
+$it = New-Table 1 @('auto', '*', '24', '180')
 $ib = New-Flow
+$ib.WrapContents = $true; $ib.AutoSize = $true; $ib.AutoSizeMode = 'GrowAndShrink'; $ib.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 4)
 $fromFileBtn = New-Button 'Install from file...'
 $fromFileBtn.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
 $script:ToggleButton = New-Button 'Disable' 90
 $script:UninstallButton = New-Button 'Uninstall' 90
+$refreshDirBtn = New-Button 'Refresh install folder'
+$script:UpdateButton = New-Button 'Update' 80
+$checkUpdBtn = New-Button 'Check for updates'
 $conflictBtn = New-Button 'Check conflicts'
 $instReqBtn = New-Button 'Check requirements'
-$openGameBtn = New-Button 'Open game folder'
-$openModsBtn = New-Button 'Open Mods folder'
-$openLogBtn = New-Button 'Open loader log'
-$ib.Controls.AddRange(@($fromFileBtn, $script:ToggleButton, $script:UninstallButton, $conflictBtn, $instReqBtn, $openGameBtn, $openModsBtn, $openLogBtn))
+$cfgBtn = New-Button 'Mod settings...'
+$openBtn = New-Button 'Open...' 80
+$script:OpenMenu = New-Object Windows.Forms.ContextMenuStrip
+foreach ($t in @('Game folder', 'Mods folder', 'BepInEx plugins folder', 'Loader log')) { [void]$script:OpenMenu.Items.Add($t) }
+$ib.Controls.AddRange(@($fromFileBtn, $refreshDirBtn, $script:UpdateButton, $script:ToggleButton, $script:UninstallButton, $checkUpdBtn, $conflictBtn, $instReqBtn, $cfgBtn, $openBtn))
 $script:InstList = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
-Add-Columns $script:InstList @('Mod', 330, 'Version', 80, 'Status', 110, 'Loader', 95, 'Files', 50, 'Nexus', 70, 'Installed', 130)
+Add-Columns $script:InstList @('Mod', 290, 'Version', 75, 'Update', 120, 'Status', 105, 'Loader', 90, 'Files', 45, 'Nexus', 65, 'Installed', 125)
 $script:InstFiles = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Both'; WordWrap = $false
     Font = (New-Object Drawing.Font('Consolas', 9)); BackColor = [Drawing.SystemColors]::Window }
 $it.Controls.Add($ib, 0, 0); $it.Controls.Add($script:InstList, 0, 1); $it.Controls.Add((New-Label 'Files installed by the selected mod (paths relative to the game folder):'), 0, 2); $it.Controls.Add($script:InstFiles, 0, 3)
@@ -1428,20 +1821,31 @@ $script:InstList.Add_SelectedIndexChanged({ Update-InstalledDetails })
 $fromFileBtn.Add_Click({ Invoke-InstallFromFile })
 $script:ToggleButton.Add_Click({ Invoke-Toggle })
 $script:UninstallButton.Add_Click({ Invoke-Uninstall })
-$openGameBtn.Add_Click({ if (Test-Path -LiteralPath $script:Config.GamePath) { Start-Process explorer.exe $script:Config.GamePath } })
-$openModsBtn.Add_Click({
-    $p = Join-Path $script:Config.GamePath 'Mods'
-    if (-not (Test-Path -LiteralPath $p)) { $p = $script:Config.GamePath }
-    if (Test-Path -LiteralPath $p) { Start-Process explorer.exe $p }
-})
-$openLogBtn.Add_Click({
-    # the newest log of whichever loader is installed
-    $logs = @(foreach ($rel in @('MelonLoader\Latest.log', 'BepInEx\LogOutput.log', 'BepInEx\LogOutput.txt')) {
-        $p = Join-Path $script:Config.GamePath $rel
-        if (Test-Path -LiteralPath $p) { Get-Item -LiteralPath $p }
-    })
-    if ($logs.Count) { Start-Process notepad.exe ($logs | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName }
-    else { [void](Show-Msg 'No MelonLoader\Latest.log or BepInEx\LogOutput.log yet - start the game once.') }
+$refreshDirBtn.Add_Click({ Invoke-RefreshInstallFolder })
+$cfgBtn.Add_Click({ $e = Get-SelectedInstalled; Show-ModConfigDialog $(if ($e) { [string]$e.Name } else { '' }) })
+$script:UpdateButton.Add_Click({ Invoke-ModUpdate })
+$checkUpdBtn.Add_Click({ Invoke-UpdateCheck -Manual })
+$openBtn.Add_Click({ $script:OpenMenu.Show($this, (New-Object Drawing.Point(0, $this.Height))) })
+$script:OpenMenu.Add_ItemClicked({
+    param($s, $e)
+    $g = $script:Config.GamePath
+    switch ([string]$e.ClickedItem.Text) {
+        'Game folder' { if (Test-Path -LiteralPath $g) { Start-Process explorer.exe $g } }
+        'Mods folder' { $p = Join-Path $g 'Mods'; if (-not (Test-Path -LiteralPath $p)) { $p = $g }; if (Test-Path -LiteralPath $p) { Start-Process explorer.exe $p } }
+        'BepInEx plugins folder' {
+            $p = Join-Path $g 'BepInEx\plugins'
+            if (Test-Path -LiteralPath $p) { Start-Process explorer.exe $p } else { [void](Show-Msg 'There is no BepInEx\plugins folder in the game folder (BepInEx is not installed).') }
+        }
+        'Loader log' {
+            # the newest log of whichever loader is installed
+            $logs = @(foreach ($rel in @('MelonLoader\Latest.log', 'BepInEx\LogOutput.log', 'BepInEx\LogOutput.txt')) {
+                $p = Join-Path $g $rel
+                if (Test-Path -LiteralPath $p) { Get-Item -LiteralPath $p }
+            })
+            if ($logs.Count) { Start-Process notepad.exe ($logs | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName }
+            else { [void](Show-Msg 'No MelonLoader\Latest.log or BepInEx\LogOutput.log yet - start the game once.') }
+        }
+    }
 })
 
 # nxm links queued by a second instance (or 'show' when the .cmd is started again)
@@ -1482,6 +1886,7 @@ $script:Form.Add_Shown({
         catch { Set-Status "Could not validate the saved API key: $($_.Exception.Message)" }
     }
     Import-ModList
+    if (-not $script:TestMode) { try { Invoke-AppUpdateCheck } catch { } }
     if ($script:InitialNxm) { Invoke-NxmLink $script:InitialNxm }
     $script:QueueTimer.Start()
     if ($script:TestMode) { Invoke-SelfTest }
@@ -1537,7 +1942,11 @@ function Invoke-SelfTestSteps {
         Show-ConflictsDialog
         Write-TestLog "conflicts: $(@(Get-PmpConflicts $script:Config.GamePath | ForEach-Object { $_.Kind }) -join ', ')"
         Show-RequirementsDialog @([pscustomobject]@{ ModId = 100; Name = 'Bomb Squad' }) 'Requirements of Bomb Squad'
+        Invoke-RefreshInstallFolder
+        Show-ModConfigDialog
     }
+    Write-TestLog "update check: $(@($script:ModUpdates.Keys | ForEach-Object { $u = $script:ModUpdates[$_]; "$($u.State) $($u.Note)" }) -join '; ')"
+    Write-TestLog "installed list: $(@($script:InstList.Items | ForEach-Object { "$($_.Text) [$($_.SubItems[2].Text)]" }) -join '; ')"
     $rows = Get-RequirementRows @([pscustomobject]@{ ModId = 100; Name = 'Bomb Squad' })
     Write-TestLog "requirements for 100: $(($rows | ForEach-Object { "$($_.Req.Name) = $($_.State)" }) -join '; ')"
 }

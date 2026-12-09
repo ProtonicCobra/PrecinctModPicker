@@ -35,6 +35,43 @@ $e2 = Install-PmpMod $game (Get-PmpInstallPlan $st2) @{ Name = 'Manual Trainer';
 # a second mod that overwrites CoolMod.dll, so the conflict resolver has something to show
 $st3 = New-PmpStagingDir; Set-Content "$st3\CoolMod.dll" 'patched'
 [void](Install-PmpMod $game (Get-PmpInstallPlan $st3) @{ Name = 'Cool Mod Patch'; Version = '1.1'; ModId = 56; FileId = 2; FileName = 'patch.zip' })
+# mods installed by hand (for Refresh install folder), one mod whose files were deleted by hand
+Set-Content "$game\Mods\HandMod.dll" 'x'
+New-Item -ItemType Directory -Force "$game\BepInEx\plugins\FolderMod" | Out-Null
+Set-Content "$game\BepInEx\plugins\FolderMod\FolderMod.dll" 'x'; Set-Content "$game\BepInEx\plugins\FolderMod\readme.txt" 'x'
+$st4 = New-PmpStagingDir; Set-Content "$st4\GoneMod.dll" 'x'
+$gone = Install-PmpMod $game (Get-PmpInstallPlan $st4) @{ Name = 'Gone Mod'; Version = '1.0'; ModId = 0; FileId = 0; FileName = 'GoneMod.dll' }
+Remove-Item "$game\Mods\GoneMod.dll"
+# settings files for the config editor
+Set-Content "$game\UserData\MelonPreferences.cfg" -Encoding ASCII -Value @'
+[CoolMod]
+# Turns the cool feature on
+Enabled = true
+Speed = 1.5
+Greeting = "Hello"
+
+[MelonLoader]
+DebugMode = false
+'@
+New-Item -ItemType Directory -Force "$game\BepInEx\config" | Out-Null
+Set-Content "$game\BepInEx\config\com.test.foldermod.cfg" -Encoding ASCII -Value @'
+## Settings file was created by plugin FolderMod v1.0.0
+## Plugin GUID: com.test.foldermod
+
+[General]
+
+## How many police units to spawn
+# Setting type: Int32
+# Default value: 4
+# Acceptable value range: From 1 to 20
+Units = 6
+
+## Difficulty preset
+# Setting type: Difficulty
+# Default value: Normal
+# Acceptable values: Easy, Normal, Hard
+Preset = Hard
+'@
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $code = Invoke-App @('-GamePath', $game, '-ScreenshotDir', $OutDir, '-PreviewArchive', $zip)

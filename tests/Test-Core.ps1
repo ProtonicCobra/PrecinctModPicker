@@ -272,6 +272,80 @@ $threw = $false; try { Assert-PmpRateBudget } catch { $threw = $_.Exception.Data
 Check "per-minute burst cap" $threw
 $script:PmpRecentMs.Clear()
 
+# --- mod updates (1.2.0): versions, "changed since install" hint, picking the new file (no requests)
+Check "version compare" ((Compare-PmpVersion '1.10' '1.9') -eq 1 -and (Compare-PmpVersion 'v1.2' '1.2.0') -eq 0 -and (Compare-PmpVersion '1.0' '1.0-beta') -eq 1 -and (Compare-PmpVersion '0.9' '1.0') -eq -1)
+$ue = [pscustomobject]@{ Id = 'u1'; ModId = 5; FileId = 10; Version = '1.0'; InstalledAt = '2026-11-01 10:00'; FileName = 'Cool Mod v1.0.zip' }
+Check "update hints" ((Get-PmpUpdateHint $ue ([pscustomobject]@{ ModId = 5; Version = '1.1'; Updated = [DateTime]'2026-12-01' })).State -eq 'Newer' -and
+    (Get-PmpUpdateHint $ue ([pscustomobject]@{ ModId = 5; Version = '1.0'; Updated = [DateTime]'2026-12-01' })).State -eq 'Changed' -and
+    (Get-PmpUpdateHint $ue ([pscustomobject]@{ ModId = 5; Version = '1.0'; Updated = [DateTime]'2026-11-01 10:30' })).State -eq 'Current')
+$uf = @((New-PmpFile 10 'Cool Mod MelonLoader v1.0' '1.0' 'OLD_VERSION' '' 1 ([DateTime]'2026-10-30') $null),
+    (New-PmpFile 11 'Cool Mod MelonLoader v1.1' '1.1' 'MAIN' '' 1 ([DateTime]'2026-11-30') $null),
+    (New-PmpFile 12 'Cool Mod BepInEx v1.1' '1.1' 'MAIN' '' 1 ([DateTime]'2026-11-30') $null),
+    (New-PmpFile 13 'Extra textures' '1.0' 'OPTIONAL' '' 1 ([DateTime]'2026-12-02') $null))
+Check "new file matched to the installed one (MelonLoader build)" ((Find-PmpUpdateFile $ue $uf).FileId -eq 11)
+$ue2 = [pscustomobject]@{ Id = 'u2'; ModId = 6; FileId = 20; Version = '1.0'; InstalledAt = '2026-12-05 10:00'; FileName = 'x.zip' }
+Check "an unrelated misc upload is not an update" (-not (Find-PmpUpdateFile $ue2 @((New-PmpFile 20 'Thing v1.0' '1.0' 'MAIN' '' 1 ([DateTime]'2026-12-01') $null), (New-PmpFile 21 'Thing readme' '1.0' 'MISCELLANEOUS' '' 1 ([DateTime]'2026-12-06') $null))))
+Check "program update check is a placeholder while the repo is private" ((Get-PmpAppUpdate).Message -like '*not available yet*')
+
+# --- Refresh install folder (1.2.0): mods installed by hand and list entries whose files are gone
+$savedMan = Get-PmpManifest; Save-PmpManifest @()   # this section uses its own game folder
+$g2 = Join-Path $root 'Game2'
+New-Item -ItemType Directory -Force "$g2\Mods", "$g2\BepInEx\plugins\FolderMod", "$g2\BepInEx\plugins\Tracked" | Out-Null
+Set-Content "$g2\Precinct.exe" 'x'
+Set-Content "$g2\Mods\HandMod.dll" 'x'; Set-Content "$g2\Mods\OffMod.dll.disabled" 'x'; Set-Content "$g2\Mods\notes.txt" 'x'
+Set-Content "$g2\BepInEx\plugins\FolderMod\FolderMod.dll" 'x'; Set-Content "$g2\BepInEx\plugins\FolderMod\readme.txt" 'x'
+$stT = New-PmpStagingDir; New-Item -ItemType Directory -Force "$stT\plugins\Tracked" | Out-Null; Set-Content "$stT\plugins\Tracked\Tracked.dll" 'x'
+$trk = Install-PmpMod $g2 (Get-PmpInstallPlan $stT 'BepInEx') @{ Name = 'Tracked'; Version = '1'; ModId = 0; FileId = 0; FileName = 't.zip' }
+Set-Content "$g2\BepInEx\plugins\Tracked\Tracked.cfg" 'written at runtime'
+$stG = New-PmpStagingDir; Set-Content "$stG\GoneMod.dll" 'x'
+$gone = Install-PmpMod $g2 (Get-PmpInstallPlan $stG) @{ Name = 'Gone Mod'; Version = '1'; ModId = 0; FileId = 0; FileName = 'g.dll' }
+Remove-Item "$g2\Mods\GoneMod.dll"
+$fakeMods = @([pscustomobject]@{ ModId = 77; Name = 'Hand Mod' }, [pscustomobject]@{ ModId = 78; Name = 'Totally Different' })
+$scan = Find-PmpUntrackedMods $g2 $fakeMods
+"   found: $(@($scan.Found | ForEach-Object { "$($_.Name) [$($_.Where); $($_.Files -join ',')]" }) -join '; ')"
+Check "hand-installed DLLs and plugin folders found, tracked ones skipped" ($scan.Found.Count -eq 3 -and
+    @($scan.Found | Where-Object Name -eq 'FolderMod').Files.Count -eq 2 -and -not @($scan.Found | Where-Object Name -eq 'Tracked').Count)
+Check "disabled DLL found as a disabled mod" (@($scan.Found | Where-Object { $_.Name -eq 'OffMod' -and -not $_.Enabled -and $_.Files[0] -eq 'Mods\OffMod.dll' }).Count -eq 1)
+Check "found DLL matched to its Nexus mod" (($scan.Found | Where-Object Name -eq 'HandMod').Match.ModId -eq 77)
+Check "entry with deleted files reported" ($scan.Missing.Count -eq 1 -and $scan.Missing[0].Id -eq $gone.Id)
+$added = Add-PmpFoundMods $scan.Found
+$rescan = Find-PmpUntrackedMods $g2 $fakeMods
+Check "after adding, nothing new is found and nothing moved" ($added.Count -eq 3 -and $rescan.Found.Count -eq 0 -and (Test-Path "$g2\Mods\HandMod.dll") -and
+    ((Get-PmpManifest) | ForEach-Object { $_ } | Where-Object Name -eq 'Hand Mod').ModId -eq 77)
+[void](Set-PmpModEnabled $g2 ($added | Where-Object Name -eq 'OffMod').Id $true)
+Check "a found disabled mod can be enabled" ((Test-Path "$g2\Mods\OffMod.dll") -and -not (Test-Path "$g2\Mods\OffMod.dll.disabled"))
+[void](Uninstall-PmpMod $g2 ($added | Where-Object Name -eq 'FolderMod').Id)
+Check "uninstalling a found folder mod removes the folder" (-not (Test-Path "$g2\BepInEx\plugins\FolderMod"))
+foreach ($x in (Get-PmpManifest).ToArray()) { [void](Uninstall-PmpMod $g2 $x.Id) }
+Save-PmpManifest $savedMan
+
+# --- mod settings editor (1.2.0): MelonPreferences (TOML) and BepInEx .cfg, only edited lines change
+New-Item -ItemType Directory -Force "$g2\UserData", "$g2\BepInEx\config" | Out-Null
+$melon = "[CoolMod]`r`n# Turns the cool feature on`r`nEnabled = true`r`nSpeed = 1.5`r`nGreeting = `"Hello`" # inline`r`n`"Key With Space`" = 3`r`nList = [ 1, 2 ]`r`n`r`n[Other]`r`nEnabled = false`r`n"
+[IO.File]::WriteAllText("$g2\UserData\MelonPreferences.cfg", $melon)
+$bep = "## Settings file was created by plugin FolderMod v1.0.0`n`n[General]`n`n## How many units`n# Setting type: Int32`n# Default value: 4`n# Acceptable value range: From 1 to 20`nUnits = 6`n`n## Difficulty`n# Setting type: Difficulty`n# Default value: Normal`n# Acceptable values: Easy, Normal, Hard`nPreset = Hard`n"
+[IO.File]::WriteAllText("$g2\BepInEx\config\com.test.foldermod.cfg", $bep)
+Set-Content "$g2\UserData\Extra.json" '{"a": 1}'
+$cf = Get-PmpConfigFiles $g2
+Check "config files found (MelonPreferences, BepInEx, other)" ((@($cf | ForEach-Object { $_.Kind }) -join ',') -eq 'Melon,BepInEx,Text')
+$ms = Read-PmpConfigSettings "$g2\UserData\MelonPreferences.cfg" 'Melon'
+$sp = $ms | Where-Object Key -eq 'Speed'; $gr = $ms | Where-Object Key -eq 'Greeting'
+Check "MelonPreferences parsed (types, quotes, description, sections)" ($ms.Count -eq 6 -and ($ms | Where-Object { $_.Key -eq 'Enabled' -and $_.Section -eq 'CoolMod' }).Type -eq 'Bool' -and
+    $sp.Type -eq 'Float' -and $gr.Quoted -and $gr.Value -eq 'Hello' -and ($ms | Where-Object Key -eq 'Key With Space').Type -eq 'Int' -and
+    ($ms | Where-Object Key -eq 'List').Type -eq 'Raw' -and ($ms | Where-Object { $_.Key -eq 'Enabled' -and $_.Section -eq 'CoolMod' }).Description -eq 'Turns the cool feature on')
+$bk = Save-PmpConfigSettings "$g2\UserData\MelonPreferences.cfg" $ms @{ ([string]$sp.Line) = '2.25'; ([string]$gr.Line) = 'Say "hi"' }
+$after = [IO.File]::ReadAllText("$g2\UserData\MelonPreferences.cfg")
+Check "MelonPreferences saved: only edited lines changed, CRLF kept, backup made" ($after -eq $melon.Replace('Speed = 1.5', 'Speed = 2.25').Replace('Greeting = "Hello" # inline', 'Greeting = "Say \"hi\""') -and (Test-Path $bk))
+$bs = Read-PmpConfigSettings "$g2\BepInEx\config\com.test.foldermod.cfg" 'BepInEx'
+$un = $bs | Where-Object Key -eq 'Units'; $pr = $bs | Where-Object Key -eq 'Preset'
+Check "BepInEx cfg parsed (type, default, range, choices)" ($un.Type -eq 'Int' -and $un.Default -eq '4' -and $un.Min -eq '1' -and $un.Max -eq '20' -and $pr.Type -eq 'Enum' -and ($pr.Allowed -join ',') -eq 'Easy,Normal,Hard' -and $un.Description -eq 'How many units')
+$threw = $false; try { [void](Save-PmpConfigSettings "$g2\BepInEx\config\com.test.foldermod.cfg" $bs @{ ([string]$un.Line) = '99' }) } catch { $threw = $_.Exception.Message -like '*between 1 and 20*' }
+Check "out-of-range value refused, file untouched" ($threw -and [IO.File]::ReadAllText("$g2\BepInEx\config\com.test.foldermod.cfg") -eq $bep)
+[void](Save-PmpConfigSettings "$g2\BepInEx\config\com.test.foldermod.cfg" $bs @{ ([string]$un.Line) = '12'; ([string]$pr.Line) = 'Easy' })
+Check "BepInEx cfg saved, LF kept" ([IO.File]::ReadAllText("$g2\BepInEx\config\com.test.foldermod.cfg") -eq $bep.Replace('Units = 6', 'Units = 12').Replace('Preset = Hard', 'Preset = Easy'))
+$threw = $false; try { [void](Save-PmpConfigText "$g2\UserData\Extra.json" '{"a": ') } catch { $threw = $true }
+Check "invalid JSON is not saved" ($threw -and (Get-Content -Raw "$g2\UserData\Extra.json") -match '"a": 1')
+
 # --- Play button: Steam app id from the library manifest (the game is not started here)
 $lib = Join-Path $root 'SteamLib\steamapps'; New-Item -ItemType Directory -Force "$lib\common\The Precinct" | Out-Null
 Set-Content "$lib\appmanifest_490110.acf" "`"AppState`"`n{`n`t`"appid`"`t`t`"490110`"`n`t`"name`"`t`t`"The Precinct`"`n`t`"installdir`"`t`t`"The Precinct`"`n}"

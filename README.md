@@ -10,7 +10,41 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 
 ## What's new
 
-### 1.1.1 (2026-12-08)
+### 1.2.0 (2026-12-09)
+
+- **Mod update checker.** Like the Nexus site, an installed mod counts as out of date when Nexus lists a
+  newer version, or a newer file was uploaded after you installed it. The *Update* column on the Installed
+  tab shows "vX available", the tab title shows how many updates there are, and the *Update* button installs
+  the new file and removes the old version (a disabled mod stays disabled). It finds the file that replaces
+  yours, so a mod with separate MelonLoader and BepInEx builds updates to the right one, and an author
+  only editing the mod page isn't reported as an update. It runs when the mod list loads (turn it off in
+  *Settings > Updates*) or with *Check for updates*. It uses the saved mod list and asks Nexus only about
+  mods that changed, at most 10 per check.
+- **Refresh install folder** (Installed tab). Finds mods you installed by hand: DLLs and plugin folders in
+  `Mods`, `Plugins`, `UserLibs`, `BepInEx\plugins` and `BepInEx\patchers` that aren't in the list yet,
+  including disabled ones. Tick the ones to add. Where a name clearly matches a Nexus mod, it's linked to it
+  and gets update checks and requirements. Nothing in the game folder is changed, and settings in
+  `UserData` are left alone. It also lists mods in the list whose files were deleted by hand, so you can
+  remove them (files they had replaced are put back from the backups).
+- **Mod settings editor** (*Installed > Mod settings...*), for mods without an in-game options menu:
+  - MelonLoader mods (`UserData\MelonPreferences.cfg`, one page per mod) and BepInEx plugins
+    (`BepInEx\config\*.cfg`) get a form. On/off settings are checkboxes, choices are drop-downs, and
+    numbers are checked against the allowed range. Each setting shows its description and has a
+    *Default* button when the default is known.
+  - Other config files in `UserData` (`.json`, `.toml`, `.cfg`, `.ini`, ...) open in a text editor;
+    JSON is checked before saving.
+  - Only the lines you change are rewritten; comments and order stay. The old file is backed up first
+    (the last 10 per file, in `config-backups\`).
+  - It warns you if The Precinct is running, because the loaders write these files back when the game
+    closes. A mod's settings appear after it has run once.
+- **Program update check** in *Settings > Updates*. For now it's a placeholder: the GitHub repository is
+  private, so its releases can't be read without signing in. It will look for a newer release at most once
+  a day once the releases are public. It never downloads or replaces itself; it only links to the release page.
+- The Installed tab's *Open game folder*, *Open Mods folder* and *Open loader log* buttons are now one
+  *Open...* menu, which also opens `BepInEx\plugins`.
+- Fixed: *Check requirements* on the Installed tab failed when more than one Nexus mod was installed.
+
+### 1.1.1 (2026-12-08, not released on its own; included in 1.2.0)
 
 - **Nexus API rate limits are respected.** Nexus allows 20,000 requests a day per account, then 500 an hour.
   The app stays far below that:
@@ -95,8 +129,11 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 - **Installed tab**: every installed file is tracked per mod and anything overwritten is backed up.
   - *Uninstall* restores the backups.
   - *Enable/Disable* renames `.dll` to `.dll.disabled` and back.
-  - *Install from file...* handles manual downloads.
+  - *Install from file...* handles manual downloads, and *Refresh install folder* adds mods you
+    copied in by hand.
+  - *Update* installs a newer version; *Check for updates* checks again now.
   - *Check conflicts* and *Check requirements* run the checks described above.
+  - *Mod settings...* edits MelonLoader and BepInEx mod settings.
 - **Game folder** is found automatically in your Steam libraries, or use *Browse...* to pick `Precinct.exe`.
 - **Dark mode** toggle (the first launch follows your Windows app theme).
 
@@ -137,6 +174,9 @@ If you move the exe, the registration follows it on the next launch.
 | `backups\`       | Game files that a mod overwrote, restored on uninstall         |
 | `versions\`      | Each mod's copy of files that several mods share (conflict resolver) |
 | `downloads\`     | Downloaded archives                                            |
+| `cache\`         | Saved Nexus answers (mod list, files, requirements)            |
+| `config-backups\`| Mod settings files as they were before each save in the editor |
+| `ratelimit.json` | Nexus API request counts                                       |
 
 Turning portable mode on or off copies everything except `downloads\` and restarts the app. Turning it
 off renames the portable folder instead of deleting it. The DPAPI-encrypted key only opens for the same
@@ -162,7 +202,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File src\ModPicker.ps1
 
 | Path                     | Contents                                                       |
 |--------------------------|----------------------------------------------------------------|
-| `src\ModPicker.Core.ps1` | Nexus API, nxm handler, DPAPI, install/uninstall, conflicts, requirements, portable mode (no UI) |
+| `src\ModPicker.Core.ps1` | Nexus API, nxm handler, DPAPI, install/uninstall, conflicts, requirements, updates, settings files, portable mode (no UI) |
 | `src\ModPicker.ps1`      | WinForms UI                                                    |
 | `src\PmpNative.cs`       | Dark title bar, dark scrollbars, themed list drawing           |
 | `src\Launcher.cs`        | The exe: hosts the embedded scripts in-process                 |
