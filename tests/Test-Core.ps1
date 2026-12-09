@@ -186,12 +186,22 @@ $script:PmpAppDir = Join-Path $root 'app'; $script:PmpPortableDir = Join-Path $s
 $script:PmpRoamingDir = Join-Path $root 'roaming'; $script:PmpDataOverride = $false
 New-Item -ItemType Directory -Force "$($script:PmpRoamingDir)\backups\abc", "$($script:PmpRoamingDir)\downloads", $script:PmpAppDir | Out-Null
 Set-Content "$($script:PmpRoamingDir)\config.json" '{"Theme":"Dark"}'; Set-Content "$($script:PmpRoamingDir)\backups\abc\f.dll" 'b'; Set-Content "$($script:PmpRoamingDir)\downloads\big.zip" 'z'
+$savedData = $script:PmpDataDir; $savedPortable = $script:PmpIsPortable
 $pe = Enable-PmpPortableMode
-Check "portable: data copied next to the app" ($pe.Files -eq 2 -and (Test-Path "$($script:PmpPortableDir)\backups\abc\f.dll") -and -not (Test-Path "$($script:PmpPortableDir)\downloads\big.zip"))
+Check "portable: data moved next to the app" ($pe.Files -eq 3 -and -not $pe.AlreadyDone -and (Test-Path "$($script:PmpPortableDir)\backups\abc\f.dll") -and (Test-Path "$($script:PmpPortableDir)\downloads\big.zip"))
+Check "portable: nothing left behind" (-not (Test-Path $script:PmpRoamingDir))
+Check "portable: app uses the moved data at once" ($script:PmpDataDir -eq $script:PmpPortableDir)
+$pe2 = Enable-PmpPortableMode
+Check "portable: already done, nothing moved again" ($pe2.AlreadyDone -and $pe2.Files -eq 0)
 Set-Content "$($script:PmpPortableDir)\config.json" '{"Theme":"Light"}'
+# an interrupted earlier move: an older copy already in %APPDATA% must not win
+New-Item -ItemType Directory -Force $script:PmpRoamingDir | Out-Null
+Set-Content "$($script:PmpRoamingDir)\config.json" '{"Theme":"Old"}'; (Get-Item "$($script:PmpRoamingDir)\config.json").LastWriteTime = (Get-Date).AddDays(-1)
 $pd = Disable-PmpPortableMode
-Check "portable off: data copied back, folder renamed" (((Get-Content "$($script:PmpRoamingDir)\config.json") -like '*Light*') -and -not (Test-Path $script:PmpPortableDir) -and (Test-Path $pd.OldFolder))
+Check "portable off: data moved back, newer copy kept" (((Get-Content "$($script:PmpRoamingDir)\config.json") -like '*Light*') -and (Test-Path "$($script:PmpRoamingDir)\backups\abc\f.dll"))
+Check "portable off: empty portable folder removed" (-not (Test-Path $script:PmpPortableDir) -and -not $pd.OldFolder)
 $script:PmpAppDir, $script:PmpPortableDir, $script:PmpRoamingDir, $script:PmpDataOverride = $saved
+$script:PmpDataDir = $savedData; $script:PmpIsPortable = $savedPortable
 
 # --- rate limits: caching, batching and the guard (simulated - Nexus is never pushed near a limit)
 $rs = Get-PmpRateState
@@ -285,7 +295,21 @@ $uf = @((New-PmpFile 10 'Cool Mod MelonLoader v1.0' '1.0' 'OLD_VERSION' '' 1 ([D
 Check "new file matched to the installed one (MelonLoader build)" ((Find-PmpUpdateFile $ue $uf).FileId -eq 11)
 $ue2 = [pscustomobject]@{ Id = 'u2'; ModId = 6; FileId = 20; Version = '1.0'; InstalledAt = '2026-12-05 10:00'; FileName = 'x.zip' }
 Check "an unrelated misc upload is not an update" (-not (Find-PmpUpdateFile $ue2 @((New-PmpFile 20 'Thing v1.0' '1.0' 'MAIN' '' 1 ([DateTime]'2026-12-01') $null), (New-PmpFile 21 'Thing readme' '1.0' 'MISCELLANEOUS' '' 1 ([DateTime]'2026-12-06') $null))))
-Check "program update check is a placeholder while the repo is private" ((Get-PmpAppUpdate).Message -like '*not available yet*')
+Check "program update check is on (releases are public)" ($script:PmpAppUpdateEnabled)
+$script:PmpAppUpdateEnabled = $false
+Check "program update check can be switched off" ((Get-PmpAppUpdate).Message -like '*not available yet*')
+$script:PmpAppUpdateEnabled = $true
+
+# --- endorsements (1.2.1): read from the saved list (no request), plain-English refusals
+Set-PmpCachedText 'endorsements' '[{"mod_id":12,"domain_name":"theprecinct","status":"Endorsed","version":"1.0"},{"mod_id":5,"domain_name":"theprecinct","status":"Abstained"},{"mod_id":12,"domain_name":"othergame","status":"Endorsed"}]'
+$rsE = Get-PmpRateState; $beforeE = [int]$rsE.HourCount
+$en = Get-NexusEndorsements 'fake-key-not-sent'
+Check "endorsements read from the saved list, other games ignored" ($en[12] -eq 'Endorsed' -and $en[5] -eq 'Abstained' -and $en.Count -eq 2 -and [int]$rsE.HourCount -eq $beforeE)
+Check "no API key: no endorsements, no request" ((Get-NexusEndorsements $null).Count -eq 0)
+$threw = $false; try { [void](Set-NexusEndorsement 12 '1.0' $true $null) } catch { $threw = $_.Exception.Message -like '*API key*' }
+Check "endorsing without a key is refused before contacting Nexus" $threw
+Check "endorse refusals in plain words" ((ConvertTo-PmpEndorseMessage 'NOT_DOWNLOADED_MOD') -like '*downloaded*' -and (ConvertTo-PmpEndorseMessage 'TOO_SOON_AFTER_DOWNLOAD') -like '*few minutes*' -and (ConvertTo-PmpEndorseMessage 'IS_OWN_MOD') -like '*own mod*')
+Remove-Item -LiteralPath (Get-PmpCachePath 'endorsements') -Force
 
 # --- Refresh install folder (1.2.0): mods installed by hand and list entries whose files are gone
 $savedMan = Get-PmpManifest; Save-PmpManifest @()   # this section uses its own game folder
@@ -351,6 +375,70 @@ $lib = Join-Path $root 'SteamLib\steamapps'; New-Item -ItemType Directory -Force
 Set-Content "$lib\appmanifest_490110.acf" "`"AppState`"`n{`n`t`"appid`"`t`t`"490110`"`n`t`"name`"`t`t`"The Precinct`"`n`t`"installdir`"`t`t`"The Precinct`"`n}"
 Check "steam app id from manifest" ((Get-PmpSteamAppId "$lib\common\The Precinct") -eq '490110')
 Check "no app id outside a Steam library" (-not (Get-PmpSteamAppId $game))
+
+# --- settings of one installed mod (1.3.0): which settings pages belong to which mod
+$cfAll = Get-PmpConfigFiles $g2
+$bfile = $cfAll.ToArray() | Where-Object Kind -eq 'BepInEx'
+$mfile = $cfAll.ToArray() | Where-Object Kind -eq 'Melon'
+Check "BepInEx cfg names the plugin that wrote it" ($bfile.Plugin -eq 'FolderMod')
+$eFolder = [pscustomobject]@{ Name = 'Police Units Plus'; ModId = 0; Files = @('BepInEx\plugins\FolderMod\FolderMod.dll') }
+$eCool = [pscustomobject]@{ Name = 'Cool Mod'; ModId = 0; Files = @('Mods\CoolMod.dll') }
+$eOther = [pscustomobject]@{ Name = 'Unrelated Thing'; ModId = 0; Files = @('Mods\Zzz.dll') }
+$kF = Get-PmpModNameKeys $eFolder @(); $kC = Get-PmpModNameKeys $eCool @(); $kO = Get-PmpModNameKeys $eOther @()
+Check "BepInEx cfg matched to its mod by plugin folder" (Test-PmpConfigForMod $bfile $null $eFolder $kF)
+Check "MelonPreferences category matched to its mod, other categories not" ((Test-PmpConfigForMod $mfile 'CoolMod' $eCool $kC) -and -not (Test-PmpConfigForMod $mfile 'Other' $eCool $kC))
+Check "an unrelated mod gets no settings" (-not (Test-PmpConfigForMod $bfile $null $eOther $kO) -and -not (Test-PmpConfigForMod $mfile 'CoolMod' $eOther $kO))
+Check "short names only match exactly" (-not (Test-PmpNameKeyMatch 'mod' 'coolmod') -and (Test-PmpNameKeyMatch 'coolmod' 'coolmodpatch'))
+
+# --- shared asset files (draft): one store for originals and mod copies, game updates noticed
+$savedMan = Get-PmpManifest; Save-PmpManifest @()
+$g3 = "$lib\common\The Precinct"
+function Set-Build([string]$B) { Set-Content "$lib\appmanifest_490110.acf" "`"AppState`"`n{`n`t`"appid`"`t`t`"490110`"`n`t`"installdir`"`t`t`"The Precinct`"`n`t`"buildid`"`t`t`"$B`"`n}" }
+Set-Build '100'
+New-Item -ItemType Directory -Force "$g3\Precinct_Data" | Out-Null; Set-Content "$g3\Precinct.exe" 'x'
+$asset = "$g3\Precinct_Data\sharedassets0.assets"
+function Get-Asset { [IO.File]::ReadAllText($asset) }
+[IO.File]::WriteAllText($asset, ('ORIGINAL-1 ' * 500))
+$script:PmpSharedAssetsOn = $true
+Check "asset files recognised" ((Test-PmpSharedAsset 'Precinct_Data\sharedassets0.assets') -and (Test-PmpSharedAsset 'Precinct_Data\resources.assets.resS') -and
+    (Test-PmpSharedAsset 'Precinct_Data\level3') -and (Test-PmpSharedAsset 'Precinct_Data\StreamingAssets\aa\StandaloneWindows64\cars.bundle') -and
+    -not (Test-PmpSharedAsset 'Mods\x.assets') -and -not (Test-PmpSharedAsset 'Precinct_Data\Managed\Assembly-CSharp.dll'))
+$sa = New-PmpStagingDir; [IO.File]::WriteAllText("$sa\sharedassets0.assets", 'MOD-A')
+$planA = Get-PmpInstallPlan $sa
+Check "a loose asset file goes to the game's data folder" ($planA[0].Destination -eq 'Game data')
+$a1 = Install-PmpMod $g3 $planA @{ Name = 'Texture A'; Version = '1'; ModId = 0; FileId = 0; FileName = 'a.zip' }
+$idx = Get-PmpAssetIndex; $o1 = $idx['precinct_data\sharedassets0.assets']
+Check "asset mod installed; original kept once in the store with the build id, no per-mod copy" ((Get-Asset) -eq 'MOD-A' -and $o1.BuildId -eq '100' -and
+    (Test-Path (Get-PmpAssetBlobPath $o1.Hash)) -and -not (Test-Path "$env:PMP_DATADIR\backups\$($a1.Id)") -and @($a1.Assets).Count -eq 1)
+$sb = New-PmpStagingDir; [IO.File]::WriteAllText("$sb\sharedassets0.assets", 'MOD-B')
+$a2 = Install-PmpMod $g3 (Get-PmpInstallPlan $sb) @{ Name = 'Texture B'; Version = '1'; ModId = 0; FileId = 0; FileName = 'b.zip' }
+Check "second asset mod: the first mod's copy is backed up by reference, not copied again" ((Get-Asset) -eq 'MOD-B' -and $a2.Backups[0].Store -eq $a1.Assets[0].Hash -and (Get-PmpAssetStoreInfo).Files -eq 3)
+[void](Set-PmpModEnabled $g3 $a2.Id $false); $offB = Get-Asset
+[void](Set-PmpModEnabled $g3 $a2.Id $true)
+Check "disable puts the previous file back, enable the mod's copy" ($offB -eq 'MOD-A' -and (Get-Asset) -eq 'MOD-B')
+$ok = Test-PmpSharedAssets $g3
+Check "check: nothing replaced" (@($ok | Where-Object State -ne 'OK').Count -eq 0 -and $ok.Count -eq 1)
+# a game update: Steam puts a new original back and the build id changes
+Set-Build '101'; [IO.File]::WriteAllText($asset, ('ORIGINAL-2 ' * 600))
+$res = Test-PmpSharedAssets $g3
+$o2 = (Get-PmpAssetIndex)['precinct_data\sharedassets0.assets']
+Check "check: game update noticed and the new original saved" (@($res | Where-Object { $_.State -eq 'Replaced' -and $_.GameUpdated -and $_.Entry.Name -eq 'Texture B' }).Count -eq 1 -and
+    $o2.BuildId -eq '101' -and $o2.Hash -ne $o1.Hash)
+Check "mod copy put back on request" ((Restore-PmpModAssets $g3 @($res)) -eq 1 -and (Get-Asset) -eq 'MOD-B' -and @((Test-PmpSharedAssets $g3).ToArray() | Where-Object State -ne 'OK').Count -eq 0)
+[void](Uninstall-PmpMod $g3 $a2.Id)
+Check "uninstalling the top mod puts the one below back" ((Get-Asset) -eq 'MOD-A')
+[void](Uninstall-PmpMod $g3 $a1.Id)
+Check "uninstalling the last asset mod restores the newest original; unused stored files deleted" ((Get-Asset) -eq ('ORIGINAL-2 ' * 600) -and (Get-PmpAssetStoreInfo).Files -eq 1)
+$a3 = Install-PmpMod $g3 (Get-PmpInstallPlan $sa) @{ Name = 'Texture A'; Version = '1'; ModId = 0; FileId = 0; FileName = 'a.zip' }
+$off = Restore-PmpAssetOriginals $g3
+Check "restore originals disables the asset mods and puts the game's file back" (@($off).Count -eq 1 -and (Get-Asset) -eq ('ORIGINAL-2 ' * 600) -and -not ((Get-PmpManifest).ToArray() | Where-Object Id -eq $a3.Id).Enabled)
+[void](Uninstall-PmpMod $g3 $a3.Id)
+$script:PmpSharedAssetsOn = $false
+$sc = New-PmpStagingDir; [IO.File]::WriteAllText("$sc\sharedassets0.assets", 'MOD-C')
+$a4 = Install-PmpMod $g3 (Get-PmpInstallPlan $sc) @{ Name = 'Texture C'; Version = '1'; ModId = 0; FileId = 0; FileName = 'c.zip' }
+Check "with the option off, asset files use the normal per-mod backup" (-not @(Get-PmpEntryAssets $a4).Count -and (Test-Path "$env:PMP_DATADIR\backups\$($a4.Id)\Precinct_Data\sharedassets0.assets"))
+[void](Uninstall-PmpMod $g3 $a4.Id)
+Save-PmpManifest $savedMan
 
 # --- 7z via 7-Zip
 $sz = Find-Pmp7Zip

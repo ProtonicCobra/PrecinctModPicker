@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A problem with a mod itself
+    url: https://www.nexusmods.com/theprecinct
+    about: Crashes or bugs in a mod belong on that mod's page on Nexus Mods (Posts or Bugs tab).
+  - name: Buy The Precinct
+    url: https://store.steampowered.com/app/490110/The_Precinct/
+    about: There is no support for pirated copies of the game.

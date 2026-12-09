@@ -10,6 +10,46 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
 
 ## What's new
 
+### 1.3.0 (2026-12-09)
+
+- **The Installed tab shows the selected mod** like the Browse tab does: its picture, name, a link to its
+  Nexus page and its description. Below that, where the Browse tab lists files, are **that mod's own
+  settings**, ready to change and save (with a drop-down when it has several settings files). *Files* switches
+  to the list of files it installed. Settings are matched to the mod by its name, its DLLs and plugin folder,
+  and the "created by plugin" line BepInEx writes. *Mod settings...* still shows every settings file.
+- **Shared asset files (draft, off by default).** Some mods replace the game's own Unity asset files
+  (`Precinct_Data\sharedassets*.assets`, `resources.assets`, `.resS`, level files, bundles) instead of adding
+  a DLL. Turn on *Settings > Shared asset files* and, for mods installed after that:
+  - the game's originals and each mod's copies are kept **once each** in a backup store (`asset-store\`),
+    however many mods use the same file, instead of a full copy per mod;
+  - *Disable* puts the original back and *Enable* the mod's copy (a DLL rename can't switch these files);
+  - when a game update or Steam's *Verify integrity of game files* puts the game's files back, the app
+    notices at the next start (or with *Check asset files now*), saves the new originals and asks whether
+    to put the mods' copies back or keep the game's files and disable those mods;
+  - *Restore original asset files* puts every original back at once, and uninstalling restores the newest
+    original. Settings shows how much the store holds.
+  - Loose `.assets` / `.resS` files in a download now go to the game's data folder (*Game data* in the
+    install preview).
+- **Works on smaller screens.** Every window fits the screen it opens on, button rows wrap onto a second
+  line instead of being cut off, headings and notes rewrap as windows are resized, and the picture shrinks
+  on short windows. The main window can be made smaller (760 x 480).
+- **Portable mode moves your data instead of copying it**, so no old copy is left behind in `%APPDATA%`.
+  If the data was already moved (for example the portable folder is already there), nothing is moved again.
+- **Program update check is on**: *Settings > Updates* looks for a newer release on GitHub once a day and
+  links to it. It never downloads or replaces itself.
+- Every window of the app now shows the app icon.
+- Includes 1.2.1 below.
+
+### 1.2.1 (2026-12-09, not released on its own; included in 1.3.0)
+
+- **Endorse mods** from the app: an *Endorse* button on the Browse tab, and *Endorse on Nexus* when you
+  right-click a mod on the Installed tab (which also has *Open mod page on Nexus* and *Mod settings...*).
+  Click again to withdraw an endorsement. It needs your API key. Nexus only accepts endorsements for mods you
+  downloaded with your account, a few minutes after the download, and the app tells you so in plain words.
+  Your endorsements are read once and saved for an hour.
+- Fixed: the Installed tab title wrapped onto two lines when updates were available
+  ("Installed (6) - 1 update" now fits on one line, and the tab widens to fit).
+
 ### 1.2.0 (2026-12-09)
 
 - **Mod update checker.** Like the Nexus site, an installed mod counts as out of date when Nexus lists a
@@ -120,13 +160,16 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
   (Mod Manager Download), and the `nxm://` link comes back to the app. Premium accounts download directly.
 - **Install preview**: archives are extracted (zip built in; 7z/rar through 7-Zip if installed) and each
   top-level item gets a destination you can change: `Mods`, `UserData`, `UserLibs`, `Plugins`,
-  `BepInEx\plugins`, the game folder, or Skip. The defaults are:
+  `BepInEx\plugins`, the game's data folder (`Precinct_Data`), the game folder, or Skip. The defaults are:
   - `.dll` files go to `Mods`, or to `BepInEx\plugins` for BepInEx builds;
-  - folders named `Mods`/`UserData`/`UserLibs`/`Plugins`/`BepInEx` merge into the game folder;
+  - folders named `Mods`/`UserData`/`UserLibs`/`Plugins`/`BepInEx`/`Precinct_Data` merge into the game folder;
+  - loose Unity asset files (`.assets`, `.resS`, ...) go to `Precinct_Data`;
   - readmes are skipped.
 
   A column shows which installed mods each item would overwrite.
 - **Installed tab**: every installed file is tracked per mod and anything overwritten is backed up.
+  - The selected mod's picture, description and **its own settings** are shown next to the list;
+    *Files* shows what it installed.
   - *Uninstall* restores the backups.
   - *Enable/Disable* renames `.dll` to `.dll.disabled` and back.
   - *Install from file...* handles manual downloads, and *Refresh install folder* adds mods you
@@ -134,11 +177,16 @@ One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
   - *Update* installs a newer version; *Check for updates* checks again now.
   - *Check conflicts* and *Check requirements* run the checks described above.
   - *Mod settings...* edits MelonLoader and BepInEx mod settings.
+- **Shared asset files** (draft, opt-in): one deduplicated backup store for mods that replace the game's
+  asset files, and a check for game updates that put the originals back.
 - **Game folder** is found automatically in your Steam libraries, or use *Browse...* to pick `Precinct.exe`.
 - **Dark mode** toggle (the first launch follows your Windows app theme).
 
 ## Requirements
 
+- A legitimate copy of **The Precinct**. **There is no support for pirated copies of the game**: issues
+  reported from them will be closed. Buy it on [Steam](https://store.steampowered.com/app/490110/The_Precinct/)
+  to support [Fallen Tree Games](https://www.fallentreegames.com/), who made it.
 - Windows 10 or 11 (uses the built-in .NET Framework 4 and Windows PowerShell 5.1)
 - The Precinct with a mod loader: [MelonLoader](https://github.com/LavaGang/MelonLoader/releases) or
   [BepInEx 6 (bleeding edge, Unity IL2CPP x64)](https://builds.bepinex.dev/projects/bepinex_be). Use one, not both.
@@ -176,10 +224,12 @@ If you move the exe, the registration follows it on the next launch.
 | `downloads\`     | Downloaded archives                                            |
 | `cache\`         | Saved Nexus answers (mod list, files, requirements)            |
 | `config-backups\`| Mod settings files as they were before each save in the editor |
+| `asset-store\`   | Shared asset files: game originals and mod copies, each kept once (`index.json` lists the originals) |
 | `ratelimit.json` | Nexus API request counts                                       |
 
-Turning portable mode on or off copies everything except `downloads\` and restarts the app. Turning it
-off renames the portable folder instead of deleting it. The DPAPI-encrypted key only opens for the same
+Turning portable mode on or off **moves** the data folder (nothing is copied or left behind) and restarts
+the app. If the portable folder is already there, it is used as it is and nothing is moved again. A file
+that is in use stays where it is and moves the next time. The DPAPI-encrypted key only opens for the same
 Windows account, so on another PC you'll be asked for it again.
 
 To remove the app: restore the nxm handler in Settings, uninstall your mods if you like,
@@ -202,7 +252,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File src\ModPicker.ps1
 
 | Path                     | Contents                                                       |
 |--------------------------|----------------------------------------------------------------|
-| `src\ModPicker.Core.ps1` | Nexus API, nxm handler, DPAPI, install/uninstall, conflicts, requirements, updates, settings files, portable mode (no UI) |
+| `src\ModPicker.Core.ps1` | Nexus API, nxm handler, DPAPI, install/uninstall, conflicts, requirements, updates, settings files, shared asset files, portable mode (no UI) |
 | `src\ModPicker.ps1`      | WinForms UI                                                    |
 | `src\PmpNative.cs`       | Dark title bar, dark scrollbars, themed list drawing           |
 | `src\Launcher.cs`        | The exe: hosts the embedded scripts in-process                 |
@@ -241,3 +291,10 @@ powershell -ExecutionPolicy Bypass -File tests\Test-Gui.ps1 [-Exe dist\PrecinctM
   apps that host PowerShell. The full source is here, and you can build it yourself.
 - This project is not affiliated with Nexus Mods, MelonLoader, BepInEx, or the developers or
   publishers of The Precinct.
+
+## Credits
+
+- [Nexus Mods](https://www.nexusmods.com) hosts the mods and the API this app uses. Browse
+  [The Precinct on Nexus Mods](https://www.nexusmods.com/theprecinct), and thanks to the mod authors who share
+  their work there.
+- [Fallen Tree Games](https://www.fallentreegames.com/) made The Precinct.

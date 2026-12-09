@@ -25,7 +25,7 @@ $script:PmpDataOverride = [bool]$env:PMP_DATADIR
 $script:PmpIsPortable   = (-not $script:PmpDataOverride) -and (Test-Path -LiteralPath $script:PmpPortableDir -PathType Container)
 $script:PmpDataDir      = if ($env:PMP_DATADIR) { $env:PMP_DATADIR } elseif ($script:PmpIsPortable) { $script:PmpPortableDir } else { $script:PmpRoamingDir }
 $script:PmpEntropy      = [Text.Encoding]::UTF8.GetBytes('PrecinctModPicker.apikey.v1')
-$script:PmpDestinations = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'BepInEx plugins', 'Game folder', 'Skip')
+$script:PmpDestinations = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'BepInEx plugins', 'Game data', 'Game folder', 'Skip')
 $script:PmpMergeDirs    = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'MelonLoader', 'BepInEx', 'Precinct_Data')
 $script:PmpLoaderLinks  = @(
     @{ Loader = 'MelonLoader'; Text = 'MelonLoader releases (GitHub)';                    Url = 'https://github.com/LavaGang/MelonLoader/releases' }
@@ -65,6 +65,7 @@ function Get-PmpConfig {
         CheckModUpdates    = $true
         CheckAppUpdates    = $true
         AppUpdateCheckedAt = 0
+        SharedAssets       = $false
     }
     $p = Join-Path $script:PmpDataDir 'config.json'
     if (Test-Path -LiteralPath $p) {
@@ -106,42 +107,63 @@ function Remove-PmpApiKey {
 
 # ---------------------------------------------------------------- portable mode
 
-# Copies the data folder (not staging, queue or the downloads cache). Returns the number of files copied.
-function Copy-PmpDataTree([string]$From, [string]$To) {
+# Moves the data folder's files (not staging or the nxm queue, which are only for the running app).
+# A file that is already at the destination ("already done", e.g. an earlier move was interrupted) is not moved
+# again: the newer of the two copies is kept. Empty folders left behind are removed. Returns the number moved.
+function Move-PmpDataTree([string]$From, [string]$To) {
     New-Item -ItemType Directory -Force -Path $To | Out-Null
     if (-not (Test-Path -LiteralPath $From)) { return 0 }
     $root = [IO.Path]::GetFullPath($From).TrimEnd('\') + '\'
     $n = 0
-    foreach ($f in (Get-ChildItem -LiteralPath $From -Recurse -Force -File)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $From -Recurse -Force -File)) {
         $rel = $f.FullName.Substring($root.Length)
-        if ($rel -like 'staging\*' -or $rel -like 'queue\*' -or $rel -like 'downloads\*') { continue }
+        if ($rel -like 'staging\*' -or $rel -like 'queue\*') { continue }
         $dst = Join-Path $To $rel
         New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($dst)) | Out-Null
-        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
-        $n++
+        try {
+            if (Test-Path -LiteralPath $dst) {
+                if ((Get-Item -LiteralPath $dst).LastWriteTimeUtc -ge $f.LastWriteTimeUtc) { Remove-Item -LiteralPath $f.FullName -Force; continue }
+                Remove-Item -LiteralPath $dst -Force
+            }
+            Move-Item -LiteralPath $f.FullName -Destination $dst -ErrorAction Stop
+            $n++
+        } catch { }   # in use: left where it is (a later switch moves it)
     }
+    # remove the folders that are now empty (deepest first)
+    foreach ($d in @(Get-ChildItem -LiteralPath $From -Recurse -Force -Directory | Sort-Object { $_.FullName.Length } -Descending)) {
+        if (-not @(Get-ChildItem -LiteralPath $d.FullName -Force).Count) { Remove-Item -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not @(Get-ChildItem -LiteralPath $From -Force).Count) { Remove-Item -LiteralPath $From -Force -ErrorAction SilentlyContinue }
     return $n
 }
 
-# Copies %APPDATA%\PrecinctModPicker next to the app. The app must restart to use it.
+# Moves %APPDATA%\PrecinctModPicker next to the app (nothing is left behind to get out of date).
+# If the portable folder already exists, the move was done before: it is used as it is.
+# The app must restart; until then it keeps working with the moved data.
 function Enable-PmpPortableMode {
     if ($script:PmpDataOverride) { throw 'PMP_DATADIR is set, so portable mode is not available.' }
-    if (Test-Path -LiteralPath $script:PmpPortableDir) { return [pscustomobject]@{ Path = $script:PmpPortableDir; Files = 0 } }
+    if (Test-Path -LiteralPath $script:PmpPortableDir) { return [pscustomobject]@{ Path = $script:PmpPortableDir; Files = 0; AlreadyDone = $true } }
     $probe = Join-Path $script:PmpAppDir ('.pmp-write-test-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
     try { Write-PmpText $probe 'x'; Remove-Item -LiteralPath $probe -Force }
     catch { throw "Cannot write to $($script:PmpAppDir). Move PrecinctModPicker.exe to a folder you can write to (not Program Files) and try again." }
-    try { $n = Copy-PmpDataTree $script:PmpRoamingDir $script:PmpPortableDir }
-    catch { Remove-Item -LiteralPath $script:PmpPortableDir -Recurse -Force -ErrorAction SilentlyContinue; throw }
-    return [pscustomobject]@{ Path = $script:PmpPortableDir; Files = $n }
+    $n = Move-PmpDataTree $script:PmpRoamingDir $script:PmpPortableDir
+    $script:PmpDataDir = $script:PmpPortableDir; $script:PmpIsPortable = $true
+    return [pscustomobject]@{ Path = $script:PmpPortableDir; Files = $n; AlreadyDone = $false }
 }
 
-# Copies the portable data back to %APPDATA% and renames the portable folder (kept as a backup, not deleted).
+# Moves the portable data back to %APPDATA%; the emptied portable folder is removed. Files that could not be moved
+# (in use) stay in the portable folder, which is then renamed so the app does not start in portable mode.
 function Disable-PmpPortableMode {
     if (-not (Test-Path -LiteralPath $script:PmpPortableDir)) { return [pscustomobject]@{ Path = $script:PmpRoamingDir; Files = 0; OldFolder = $null } }
-    $n = Copy-PmpDataTree $script:PmpPortableDir $script:PmpRoamingDir
-    $old = 'PrecinctModPicker-data.off-' + (Get-Date).ToString('yyyyMMdd-HHmmss')
-    Rename-Item -LiteralPath $script:PmpPortableDir -NewName $old
-    return [pscustomobject]@{ Path = $script:PmpRoamingDir; Files = $n; OldFolder = (Join-Path $script:PmpAppDir $old) }
+    $n = Move-PmpDataTree $script:PmpPortableDir $script:PmpRoamingDir
+    $old = $null
+    if (Test-Path -LiteralPath $script:PmpPortableDir) {
+        $old = 'PrecinctModPicker-data.off-' + (Get-Date).ToString('yyyyMMdd-HHmmss')
+        Rename-Item -LiteralPath $script:PmpPortableDir -NewName $old
+        $old = Join-Path $script:PmpAppDir $old
+    }
+    $script:PmpDataDir = $script:PmpRoamingDir; $script:PmpIsPortable = $false
+    return [pscustomobject]@{ Path = $script:PmpRoamingDir; Files = $n; OldFolder = $old }
 }
 
 # Command line that starts this app again (used after switching portable mode).
@@ -739,6 +761,69 @@ function Test-NexusApiKey([string]$ApiKey) {
     return [pscustomobject]@{ Name = $u.name; IsPremium = [bool]$u.is_premium; UserId = $u.user_id }
 }
 
+# ---------------------------------------------------------------- Nexus: endorsements (needs the API key)
+#
+# Your endorsements for this game: one request, saved for an hour. Endorse / withdraw is one POST each, made only
+# when you click. Nexus only accepts endorsements for mods you have downloaded (and not right after the download).
+
+# mod id -> 'Endorsed' | 'Abstained'
+function Get-NexusEndorsements([string]$ApiKey, [switch]$Refresh) {
+    $map = @{}
+    if (-not $ApiKey) { return $map }
+    $text = if ($Refresh) { $null } else { Get-PmpCachedText 'endorsements' 60 }
+    if (-not $text) {
+        try {
+            $text = Invoke-PmpHttp -Uri 'https://api.nexusmods.com/v1/user/endorsements.json' -Headers @{ apikey = $ApiKey }
+            Set-PmpCachedText 'endorsements' $text
+        } catch {
+            $text = Get-PmpCachedText 'endorsements' 0 -AllowStale
+            if (-not $text) { throw }
+        }
+    }
+    foreach ($e in @(ConvertFrom-Json $text)) {
+        foreach ($x in @($e)) {
+            if ($x -and $x.domain_name -eq $script:PmpGameDomain) { $map[[int]$x.mod_id] = [string]$x.status }
+        }
+    }
+    return $map
+}
+
+# Plain words for Nexus's endorsement refusals.
+function ConvertTo-PmpEndorseMessage([string]$Text) {
+    switch -Regex ($Text) {
+        'NOT_DOWNLOADED_MOD|must download'  { return 'Nexus only accepts endorsements for mods you have downloaded with this account.' }
+        'TOO_SOON_AFTER_DOWNLOAD|too soon'  { return 'Nexus asks you to try the mod for a while first: endorsing works a few minutes after the download.' }
+        'IS_OWN_MOD|own mod'                { return 'You cannot endorse your own mod.' }
+        default                              { return $Text }
+    }
+}
+
+# Endorse = $true endorses, $false withdraws (Nexus calls it abstain). Returns the new status.
+function Set-NexusEndorsement([int]$ModId, [string]$Version, [bool]$Endorse, [string]$ApiKey) {
+    if (-not $ApiKey) { throw 'Endorsing needs your Nexus API key (Settings > Set API key...).' }
+    $action = if ($Endorse) { 'endorse' } else { 'abstain' }
+    $body = ConvertTo-Json -Compress -InputObject @{ Version = [string]$Version }
+    try {
+        $r = ConvertFrom-Json (Invoke-PmpHttp -Uri "https://api.nexusmods.com/v1/games/$($script:PmpGameDomain)/mods/$ModId/$action.json" -Method 'POST' -Headers @{ apikey = $ApiKey } -Body $body)
+    } catch {
+        if ($_.Exception.Data['RateLimited']) { throw }
+        $ex = New-Object Exception((ConvertTo-PmpEndorseMessage ($_.Exception.Message -replace '^Nexus Mods returned an error \(HTTP \d+\): ', '')))
+        throw $ex
+    }
+    $status = if ($r.status) { [string]$r.status } elseif ($Endorse) { 'Endorsed' } else { 'Abstained' }
+    # keep the saved list in step without asking Nexus again
+    $p = Get-PmpCachePath 'endorsements'
+    if (Test-Path -LiteralPath $p) {
+        try {
+            $list = New-Object System.Collections.ArrayList
+            foreach ($e in @(ConvertFrom-Json ([IO.File]::ReadAllText($p)))) { foreach ($x in @($e)) { if ($x -and -not ($x.domain_name -eq $script:PmpGameDomain -and [int]$x.mod_id -eq $ModId)) { [void]$list.Add($x) } } }
+            [void]$list.Add([pscustomobject]@{ mod_id = $ModId; domain_name = $script:PmpGameDomain; status = $status; version = $Version })
+            Set-PmpCachedText 'endorsements' (ConvertTo-Json -InputObject @($list) -Depth 4 -Compress)
+        } catch { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    }
+    return $status
+}
+
 function Get-NexusFilePageUrl([int]$ModId, [int]$FileId) {
     # nmm=1 opens the "Mod Manager Download" page for that file (the slow-download page for free accounts).
     return "https://www.nexusmods.com/$($script:PmpGameDomain)/mods/${ModId}?tab=files&file_id=${FileId}&nmm=1"
@@ -1006,6 +1091,8 @@ function Get-PmpDefaultDestination($Item, [bool]$HasDllSibling, [string]$Loader 
     }
     $ext = $Item.Extension.ToLowerInvariant()
     if ($ext -eq '.dll') { return $modDest }
+    # a loose Unity asset file (sharedassets0.assets, resources.assets.resS, ...) replaces the game's own one
+    if (Test-PmpSharedAsset ('Precinct_Data\' + $Item.Name)) { return 'Game data' }
     if (Test-PmpDocFile $Item.Name) { return 'Skip' }
     if ($script:PmpConfigExts -contains $ext) { if ($Loader -eq 'BepInEx') { return $modDest } return 'UserData' }
     if ($ext -eq '.exe' -or $ext -eq '.bat' -or $ext -eq '.cmd') { return 'Skip' }
@@ -1049,6 +1136,7 @@ function Get-PmpDestinationBase([string]$GamePath, [string]$Destination) {
         'UserLibs'        { return (Join-Path $GamePath 'UserLibs') }
         'Plugins'         { return (Join-Path $GamePath 'Plugins') }
         'BepInEx plugins' { return (Join-Path $GamePath 'BepInEx\plugins') }
+        'Game data'       { return (Join-Path $GamePath 'Precinct_Data') }
         'Game folder'     { return $GamePath }
         default           { return $null }
     }
@@ -1123,6 +1211,7 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
     $backups = New-Object System.Collections.ArrayList
     $dirs = New-Object System.Collections.ArrayList
     $pairs = New-Object System.Collections.ArrayList
+    $assets = New-Object System.Collections.ArrayList
     $man = Get-PmpManifest
     $owners = Get-PmpFileOwners $man
 
@@ -1149,6 +1238,12 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
             if ($disk -and -not (Test-Path -LiteralPath (Get-PmpVersionPath $eff.Id $rel))) { [void](Save-PmpVersion $eff.Id $rel $disk) }
             foreach ($o in $shared.Owners) { Set-PmpProp $o 'Prefer' @(@($o.Prefer) | Where-Object { $_ -and -not $_.Equals($rel, [StringComparison]::OrdinalIgnoreCase) }) }
         }
+        $isAsset = $script:PmpSharedAssetsOn -and (Test-PmpSharedAsset $rel)
+        if ($isAsset -and (Test-Path -LiteralPath $dst) -and -not ($backups | Where-Object { $_.Path -eq $rel })) {
+            # the game's original (no mod owns it yet) or the previous mod's copy: kept once, in the asset store
+            $h = if ($shared) { Save-PmpAssetBlob $dst } else { Set-PmpAssetOriginal $GamePath $rel }
+            [void]$backups.Add([pscustomobject]@{ Path = $rel; Backup = $null; Store = $h })
+        }
         if ((Test-Path -LiteralPath $dst) -and -not ($backups | Where-Object { $_.Path -eq $rel })) {
             $bk = Join-Path $backupRoot $rel
             New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($bk)) | Out-Null
@@ -1158,6 +1253,7 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
         # a disabled copy from another mod would otherwise sit next to the new file
         if ($shared -and (Test-Path -LiteralPath "$dst.disabled")) { Remove-Item -LiteralPath "$dst.disabled" -Force }
         Copy-Item -LiteralPath $src -Destination $dst -Force
+        if ($isAsset) { [void]$assets.Add((New-PmpAssetRecord $GamePath $rel (Save-PmpAssetBlob $src))) }
         if ($shared) { [void](Save-PmpVersion $id $rel $src) }
         if (-not ($files -contains $rel)) { [void]$files.Add($rel) }
     }
@@ -1167,6 +1263,7 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
         FileName = $Info.FileName; InstalledAt = (Get-Date).ToString('yyyy-MM-dd HH:mm'); Enabled = $true
         Files = @($files); Backups = @($backups); Dirs = @($dirs); Prefer = @()
     }
+    if ($assets.Count) { $entry | Add-Member -NotePropertyName Assets -NotePropertyValue @($assets) }
     [void]$man.Add($entry)
     Save-PmpManifest $man
     return $entry
@@ -1251,7 +1348,8 @@ function Update-PmpVersionStore([string]$GamePath, $Manifest) {
             $prev = $list[$i - 1]
             if (Test-Path -LiteralPath (Get-PmpVersionPath $prev.Id $rel)) { continue }
             $bk = @($list[$i].Backups) | Where-Object { $_ -and $_.Path -eq $rel } | Select-Object -First 1
-            if ($bk) { [void](Save-PmpVersion $prev.Id $rel (Join-Path $script:PmpDataDir "backups\$($list[$i].Id)\$($bk.Backup)")) }
+            $bf = Get-PmpBackupFile $list[$i].Id $bk
+            if ($bf -and (Test-Path -LiteralPath $bf)) { [void](Save-PmpVersion $prev.Id $rel $bf) }
         }
     }
 }
@@ -1275,8 +1373,11 @@ function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
             $full = Join-Path $GamePath $rel
             foreach ($p in @($full, "$full.disabled")) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
             if ($bk) {
-                $src = Join-Path $backupRoot $bk.Backup
-                if (Test-Path -LiteralPath $src) {
+                $src = Get-PmpBackupFile $Id $bk
+                # an asset file: the newest stored original (refreshed when a game update replaced the file)
+                $orig = if ($bk.PSObject.Properties['Store'] -and $bk.Store) { (Get-PmpAssetIndex)[$rel.ToLowerInvariant()] } else { $null }
+                if ($orig -and (Test-Path -LiteralPath (Get-PmpAssetBlobPath $orig.Hash))) { $src = Get-PmpAssetBlobPath $orig.Hash }
+                if ($src -and (Test-Path -LiteralPath $src)) {
                     New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($full)) | Out-Null
                     Copy-Item -LiteralPath $src -Destination $full -Force
                 }
@@ -1292,21 +1393,25 @@ function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
             # our backup is what was there before us: it becomes the backup of the next mod that installed this file
             $nextBkRoot = Join-Path $script:PmpDataDir "backups\$($next.Id)"
             $nextBk = @($next.Backups) | Where-Object { $_ -and $_.Path -eq $rel } | Select-Object -First 1
-            if ($nextBk) { Remove-Item -LiteralPath (Join-Path $nextBkRoot $nextBk.Backup) -Force -ErrorAction SilentlyContinue }
+            if ($nextBk -and $nextBk.Backup) { Remove-Item -LiteralPath (Join-Path $nextBkRoot $nextBk.Backup) -Force -ErrorAction SilentlyContinue }
             $next.Backups = @(@($next.Backups) | Where-Object { $_ -and $_.Path -ne $rel })
-            if ($bk -and (Test-Path -LiteralPath (Join-Path $backupRoot $bk.Backup))) {
+            if ($bk -and $bk.PSObject.Properties['Store'] -and $bk.Store) {
+                $next.Backups = @($next.Backups) + $bk   # stored once in the asset store: only the record moves
+            } elseif ($bk -and (Test-Path -LiteralPath (Join-Path $backupRoot $bk.Backup))) {
                 $to = Join-Path $nextBkRoot $rel
                 New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null
                 Move-Item -LiteralPath (Join-Path $backupRoot $bk.Backup) -Destination $to -Force
                 $next.Backups = @($next.Backups) + [pscustomobject]@{ Path = $rel; Backup = $rel }
             }
         } elseif ($bk) {
-            $fallback = Join-Path $backupRoot $bk.Backup   # we were the last: our backup is the previous mod's copy
+            $fallback = Get-PmpBackupFile $Id $bk   # we were the last: our backup is the previous mod's copy
         }
         if (-not $wasWinner) { $kept++; continue }
         $newWinner = Get-PmpEffectiveOwner $others $rel
         $src = Get-PmpVersionPath $newWinner.Id $rel
         if (-not (Test-Path -LiteralPath $src) -and $fallback -and $newWinner.Id -eq $others[$others.Count - 1].Id) { $src = $fallback }
+        $wa = Get-PmpEntryAssets $newWinner | Where-Object { $_.Path -eq $rel } | Select-Object -First 1
+        if ($wa -and (Test-Path -LiteralPath (Get-PmpAssetBlobPath $wa.Hash))) { $src = Get-PmpAssetBlobPath $wa.Hash }
         if (Test-Path -LiteralPath $src) { Set-PmpDiskFile $GamePath $rel $src ([bool]$newWinner.Enabled); $restored++ } else { $kept++ }
     }
 
@@ -1330,6 +1435,7 @@ function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
     }
     $man.RemoveAt($idx)
     Save-PmpManifest $man
+    if (@(Get-PmpEntryAssets $e).Count) { [void](Remove-PmpUnusedAssetBlobs) }
     return [pscustomobject]@{ Name = $e.Name; KeptForLaterMods = $kept; Restored = $restored }
 }
 
@@ -1341,6 +1447,21 @@ function Set-PmpModEnabled([string]$GamePath, [string]$Id, [bool]$Enabled) {
     if (-not $e) { throw "Mod $Id is not in the manifest." }
     $owners = Get-PmpFileOwners $man
     $count = 0
+    # asset files: Disable puts back what was there before the mod (the original), Enable the mod's copy
+    foreach ($a in (Get-PmpEntryAssets $e)) {
+        $o = $owners[$a.Path.ToLowerInvariant()]
+        if ($o -and $o.Owners.Count -gt 1 -and (Get-PmpEffectiveOwner $o.Owners $a.Path).Id -ne $Id) { continue }
+        if ($Enabled) { Set-PmpAssetFile $GamePath $a.Path $a.Hash; $fi = Get-Item -LiteralPath (Join-Path $GamePath $a.Path); $a.Size = $fi.Length; $a.Time = $fi.LastWriteTimeUtc.Ticks; $count++; continue }
+        $bk = @($e.Backups) | Where-Object { $_ -and $_.Path -eq $a.Path } | Select-Object -First 1
+        $bf = Get-PmpBackupFile $Id $bk
+        if ($bf -and (Test-Path -LiteralPath $bf)) {
+            $full = Join-Path $GamePath $a.Path
+            Copy-Item -LiteralPath $bf -Destination "$full.pmp-tmp" -Force
+            if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
+            Move-Item -LiteralPath "$full.pmp-tmp" -Destination $full
+            $count++
+        }
+    }
     foreach ($rel in @($e.Files)) {
         if (-not $rel -or -not $rel.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)) { continue }
         $o = $owners[$rel.ToLowerInvariant()]
@@ -1372,6 +1493,204 @@ function Get-PmpEntryLoader($Entry) {
 
 function Get-PmpDllCount($Entry) {
     return @(@($Entry.Files) | Where-Object { $_ -and $_.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) }).Count
+}
+
+# ---------------------------------------------------------------- shared asset files (draft, off unless turned on in Settings)
+#
+# Some mods replace the game's own Unity asset files (Precinct_Data\sharedassets0.assets, resources.assets, .resS,
+# level files, bundles) instead of adding a DLL. Those files are large, replaced whole, and put back by Steam when
+# the game updates or its files are verified. With this on:
+#   - the game's originals and each mod's copies go in one store, data\asset-store\<sha256>.bin, so a file is kept
+#     once however many mods or backups refer to it (no per-mod copies of a 500 MB file);
+#   - data\asset-store\index.json records each original with the game's Steam build id;
+#   - each mod's entry records its copies (Assets: Path, Hash, Size, Time), so a check can tell when a game update or
+#     "Verify integrity of game files" replaced them, refresh the stored original and offer to put the mod's copy back;
+#   - Disable puts the original back, Enable the mod's copy; uninstall restores the original from the store.
+
+$script:PmpSharedAssetsOn = $false
+$script:PmpAssetPattern = '^(?i)Precinct_Data\\(?:[^\\]+\.(?:assets|ress|resource)|level\d+|globalgamemanagers|data\.unity3d|StreamingAssets\\.+\.bundle)$'
+
+function Test-PmpSharedAsset([string]$Rel) { return [bool]($Rel -match $script:PmpAssetPattern) }
+
+function Get-PmpAssetStoreDir { return (Join-Path $script:PmpDataDir 'asset-store') }
+
+function Get-PmpAssetBlobPath([string]$Hash) { return (Join-Path (Get-PmpAssetStoreDir) "$Hash.bin") }
+
+function Get-PmpFileSha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $fs = [IO.File]::OpenRead($Path)
+    try { return (-join ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') })) } finally { $fs.Dispose(); $sha.Dispose() }
+}
+
+# Puts a file in the store (once) and returns its hash.
+function Save-PmpAssetBlob([string]$Path) {
+    $hash = Get-PmpFileSha256 $Path
+    $to = Get-PmpAssetBlobPath $hash
+    if (-not (Test-Path -LiteralPath $to)) {
+        New-Item -ItemType Directory -Force -Path (Get-PmpAssetStoreDir) | Out-Null
+        $tmp = "$to.tmp"
+        Copy-Item -LiteralPath $Path -Destination $tmp -Force
+        Move-Item -LiteralPath $tmp -Destination $to -Force
+    }
+    return $hash
+}
+
+function Get-PmpAssetIndex {
+    $p = Join-Path (Get-PmpAssetStoreDir) 'index.json'
+    $idx = @{}
+    if (Test-Path -LiteralPath $p) {
+        try { foreach ($prop in (ConvertFrom-Json ([IO.File]::ReadAllText($p))).PSObject.Properties) { $idx[$prop.Name] = $prop.Value } } catch { }
+    }
+    return $idx
+}
+
+function Save-PmpAssetIndex([hashtable]$Index) {
+    New-Item -ItemType Directory -Force -Path (Get-PmpAssetStoreDir) | Out-Null
+    Write-PmpText (Join-Path (Get-PmpAssetStoreDir) 'index.json') (ConvertTo-Json ([pscustomobject]$Index) -Depth 5)
+}
+
+# Records the file now at Rel as the game's original (after a game update this replaces the older original).
+function Set-PmpAssetOriginal([string]$GamePath, [string]$Rel) {
+    $full = Join-Path $GamePath $Rel
+    $hash = Save-PmpAssetBlob $full
+    $idx = Get-PmpAssetIndex
+    $idx[$Rel.ToLowerInvariant()] = [pscustomobject]@{ Path = $Rel; Hash = $hash; Size = (Get-Item -LiteralPath $full).Length
+        BuildId = (Get-PmpSteamBuildId $GamePath); SavedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm') }
+    Save-PmpAssetIndex $idx
+    return $hash
+}
+
+# Steam build id of the installed game (changes with every game update), or $null for other stores.
+function Get-PmpSteamBuildId([string]$GamePath) {
+    $id = Get-PmpSteamAppId $GamePath
+    if (-not $id) { return $null }
+    $acf = Join-Path (Split-Path -Parent (Split-Path -Parent ([IO.Path]::GetFullPath($GamePath).TrimEnd('\')))) "appmanifest_$id.acf"
+    if (-not (Test-Path -LiteralPath $acf)) { return $null }
+    $m = [regex]::Match([IO.File]::ReadAllText($acf), '"buildid"\s+"(\d+)"')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+
+# The file a backup record points to: the asset store, or data\backups\<id>\.
+function Get-PmpBackupFile([string]$Id, $Bk) {
+    if (-not $Bk) { return $null }
+    if ($Bk.PSObject.Properties['Store'] -and $Bk.Store) { return (Get-PmpAssetBlobPath $Bk.Store) }
+    if (-not $Bk.Backup) { return $null }
+    return (Join-Path $script:PmpDataDir "backups\$Id\$($Bk.Backup)")
+}
+
+# Copies a stored file over the game's file (through a temp file, so a failed copy never leaves half a file).
+function Set-PmpAssetFile([string]$GamePath, [string]$Rel, [string]$Hash) {
+    $src = Get-PmpAssetBlobPath $Hash
+    if (-not (Test-Path -LiteralPath $src)) { throw "The stored copy of $Rel is missing from $(Get-PmpAssetStoreDir)." }
+    $full = Join-Path $GamePath $Rel
+    New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($full)) | Out-Null
+    Copy-Item -LiteralPath $src -Destination "$full.pmp-tmp" -Force
+    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
+    Move-Item -LiteralPath "$full.pmp-tmp" -Destination $full
+}
+
+# Records a mod copy just installed at Rel: @{ Path; Hash; Size; Time }.
+function New-PmpAssetRecord([string]$GamePath, [string]$Rel, [string]$Hash) {
+    $fi = Get-Item -LiteralPath (Join-Path $GamePath $Rel)
+    return [pscustomobject]@{ Path = $Rel; Hash = $Hash; Size = $fi.Length; Time = $fi.LastWriteTimeUtc.Ticks }
+}
+
+function Get-PmpEntryAssets($Entry) {
+    if (-not $Entry.PSObject.Properties['Assets']) { return @() }
+    return @($Entry.Assets | Where-Object { $_ })
+}
+
+<#
+  Checks the asset files of enabled mods against what was installed. Returns one item per file:
+    @{ Path; Entry (the mod); State = 'OK' | 'Replaced' | 'Missing'; GameUpdated (Steam build id changed since the original was saved) }
+  'Replaced': the game put its own file back (game update or verify). The new original is saved to the store right away,
+  so the backup is never older than the game. Size and time are compared first; files are only hashed when they changed.
+#>
+function Test-PmpSharedAssets([string]$GamePath) {
+    $out = New-Object System.Collections.ArrayList
+    $man = Get-PmpManifest
+    $owners = Get-PmpFileOwners $man
+    $build = Get-PmpSteamBuildId $GamePath
+    $idx = Get-PmpAssetIndex
+    $changed = $false
+    foreach ($e in $man) {
+        if (-not $e.Enabled) { continue }
+        foreach ($a in (Get-PmpEntryAssets $e)) {
+            $o = $owners[$a.Path.ToLowerInvariant()]
+            if ($o -and $o.Owners.Count -gt 1 -and (Get-PmpEffectiveOwner $o.Owners $a.Path).Id -ne $e.Id) { continue }
+            $full = Join-Path $GamePath $a.Path
+            $orig = $idx[$a.Path.ToLowerInvariant()]
+            $gameUpd = [bool]($build -and $orig -and $orig.BuildId -and $orig.BuildId -ne $build)
+            $state = 'OK'
+            if (-not (Test-Path -LiteralPath $full)) { $state = 'Missing' }
+            else {
+                $fi = Get-Item -LiteralPath $full
+                if ($fi.Length -ne [long]$a.Size -or $fi.LastWriteTimeUtc.Ticks -ne [long]$a.Time) {
+                    if ((Get-PmpFileSha256 $full) -ne $a.Hash) {
+                        $state = 'Replaced'
+                        [void](Set-PmpAssetOriginal $GamePath $a.Path); $changed = $true
+                        $gameUpd = $true
+                    } else { $a.Size = $fi.Length; $a.Time = $fi.LastWriteTimeUtc.Ticks; $changed = $true }   # same content, touched
+                }
+            }
+            [void]$out.Add([pscustomobject]@{ Path = $a.Path; Entry = $e; State = $state; GameUpdated = $gameUpd })
+        }
+    }
+    if ($changed) { Save-PmpManifest $man }
+    return , $out
+}
+
+# Puts the mods' copies back after the game replaced them (State Replaced or Missing).
+function Restore-PmpModAssets([string]$GamePath, $Items) {
+    $man = Get-PmpManifest
+    $n = 0
+    foreach ($it in @($Items)) {
+        if ($it.State -eq 'OK') { continue }
+        $e = $man | Where-Object { $_.Id -eq $it.Entry.Id } | Select-Object -First 1
+        $a = Get-PmpEntryAssets $e | Where-Object { $_.Path -eq $it.Path } | Select-Object -First 1
+        if (-not $a) { continue }
+        Set-PmpAssetFile $GamePath $a.Path $a.Hash
+        $fi = Get-Item -LiteralPath (Join-Path $GamePath $a.Path)
+        $a.Size = $fi.Length; $a.Time = $fi.LastWriteTimeUtc.Ticks
+        $n++
+    }
+    Save-PmpManifest $man
+    return $n
+}
+
+# Puts the game's original asset files back by disabling every mod that replaced one. Returns the mods disabled.
+function Restore-PmpAssetOriginals([string]$GamePath) {
+    $man = Get-PmpManifest
+    $names = @()
+    foreach ($e in @($man | Where-Object { $_.Enabled -and @(Get-PmpEntryAssets $_).Count })) {
+        [void](Set-PmpModEnabled $GamePath $e.Id $false)
+        $names += $e.Name
+    }
+    return $names
+}
+
+# Store size, for Settings: @{ Files; Bytes; Originals }.
+function Get-PmpAssetStoreInfo {
+    $d = Get-PmpAssetStoreDir
+    $files = @(Get-ChildItem -LiteralPath $d -Filter '*.bin' -File -ErrorAction SilentlyContinue)
+    $bytes = 0; foreach ($f in $files) { $bytes += $f.Length }
+    return @{ Files = $files.Count; Bytes = $bytes; Originals = (Get-PmpAssetIndex).Count }
+}
+
+# Deletes stored files nothing refers to any more (no original, no backup record, no mod copy).
+function Remove-PmpUnusedAssetBlobs {
+    $used = New-Object 'Collections.Generic.HashSet[string]'
+    foreach ($v in (Get-PmpAssetIndex).Values) { [void]$used.Add([string]$v.Hash) }
+    foreach ($e in (Get-PmpManifest)) {
+        foreach ($b in @($e.Backups)) { if ($b -and $b.PSObject.Properties['Store'] -and $b.Store) { [void]$used.Add([string]$b.Store) } }
+        foreach ($a in (Get-PmpEntryAssets $e)) { [void]$used.Add([string]$a.Hash) }
+    }
+    $n = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath (Get-PmpAssetStoreDir) -Filter '*.bin' -File -ErrorAction SilentlyContinue)) {
+        if (-not $used.Contains($f.BaseName)) { Remove-Item -LiteralPath $f.FullName -Force; $n++ }
+    }
+    return $n
 }
 
 # ---------------------------------------------------------------- mod updates
@@ -1510,6 +1829,50 @@ function Get-PmpNameKey([string]$Name) {
     return ($n -replace '[^a-z0-9]', '')
 }
 
+# Same mod by name: equal keys, or one contains the other (the shorter one at least 5 letters long).
+function Test-PmpNameKeyMatch([string]$A, [string]$B) {
+    if ($A.Length -lt 3 -or $B.Length -lt 3) { return $false }
+    if ($A -eq $B) { return $true }
+    $short = [Math]::Min($A.Length, $B.Length)
+    return ($short -ge 5 -and ($A.Contains($B) -or $B.Contains($A)))
+}
+
+# Name keys of an installed mod: its name, its Nexus name, and the names of its DLLs and plugin folders.
+function Get-PmpModNameKeys($Entry, $Mods) {
+    $keys = New-Object 'Collections.Generic.HashSet[string]'
+    [void]$keys.Add((Get-PmpNameKey $Entry.Name))
+    if ([int]$Entry.ModId) { $m = @($Mods) | Where-Object { $_ -and [int]$_.ModId -eq [int]$Entry.ModId } | Select-Object -First 1; if ($m) { [void]$keys.Add((Get-PmpNameKey $m.Name)) } }
+    foreach ($f in @($Entry.Files)) {
+        if (-not $f) { continue }
+        if ($f -match '(?i)\.dll$') { [void]$keys.Add((Get-PmpNameKey ([IO.Path]::GetFileName($f)))) }
+        if ($f -match '^(?i)BepInEx\\plugins\\([^\\]+)\\') { [void]$keys.Add((Get-PmpNameKey $Matches[1])) }
+    }
+    return @($keys | Where-Object { $_.Length -ge 3 })
+}
+
+# Does a settings page (a config file, plus the category for MelonPreferences) belong to the installed mod?
+function Test-PmpConfigForMod($File, [string]$Section, $Entry, [string[]]$Keys) {
+    $cands = @()
+    switch ($File.Kind) {
+        'Text' {
+            if (Test-PmpEntryHasFile $Entry $File.Rel) { return $true }
+            $cands = @([IO.Path]::GetFileNameWithoutExtension($File.Path))
+            if ($File.Rel -match '^(?i)UserData\\([^\\]+)\\') { $cands += $Matches[1] }
+        }
+        'Melon' { $cands = @($Section) }
+        default {
+            $base = [IO.Path]::GetFileNameWithoutExtension($File.Path)
+            $cands = @($base, ($base -split '\.')[-1], $File.Plugin)
+        }
+    }
+    foreach ($c in $cands) {
+        if (-not $c) { continue }
+        $ck = Get-PmpNameKey $c
+        foreach ($k in $Keys) { if (Test-PmpNameKeyMatch $ck $k) { return $true } }
+    }
+    return $false
+}
+
 # The Nexus mod a found DLL most likely belongs to, or $null. Only a clear match: same name, or one name contains
 # the other (at least 6 letters) and no other mod matches as well.
 function Find-PmpNexusMatch([string]$Name, $Mods) {
@@ -1618,7 +1981,19 @@ function Get-PmpConfigFiles([string]$GamePath) {
         foreach ($f in (Get-ChildItem -LiteralPath $bc -Filter '*.cfg' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
             $title = [IO.Path]::GetFileNameWithoutExtension($f.Name)
             if ($title -eq 'BepInEx') { $title = 'BepInEx (loader)' }
-            [void]$out.Add(@{ Kind = 'BepInEx'; Path = $f.FullName; Rel = (Get-PmpRelativePath $GamePath $f.FullName); Title = $title })
+            # "## Settings file was created by plugin Cool Mod v1.0.0": the plugin's name, to match the file to its mod
+            $plugin = ''
+            # (a StreamReader closed in finally: breaking out of ReadLines in PowerShell leaves the file open)
+            $sr = $null
+            try {
+                $sr = New-Object IO.StreamReader($f.FullName)
+                for ($n = 0; $n -lt 20 -and -not $sr.EndOfStream; $n++) {
+                    $l = $sr.ReadLine()
+                    if ($l -match '^##\s*Settings file was created by plugin\s+(.+?)\s+v[\d.]+') { $plugin = $Matches[1]; break }
+                    if ($l -match '^\[') { break }
+                }
+            } catch { } finally { if ($sr) { $sr.Dispose() } }
+            [void]$out.Add(@{ Kind = 'BepInEx'; Path = $f.FullName; Rel = (Get-PmpRelativePath $GamePath $f.FullName); Title = $title; Plugin = $plugin })
         }
     }
     $ud = Join-Path $GamePath 'UserData'
@@ -1737,11 +2112,11 @@ function Save-PmpConfigText([string]$Path, [string]$Text) {
 
 # ---------------------------------------------------------------- program updates (GitHub releases)
 #
-# Off until the repository's releases are public: a private repository answers 404 without a GitHub login, and this
-# app never asks for one. To switch it on, set PmpAppUpdateEnabled to $true. The check only reads the latest release
+# The repository's releases are public, so no GitHub login is needed (a private repository would answer 404, which is
+# shown as "no published release"). Set PmpAppUpdateEnabled to $false to hide the check. The check only reads the latest release
 # (GitHub allows 60 such requests an hour per connection); the app checks at most once a day and never downloads or
 # replaces itself - it links to the release page.
-$script:PmpAppUpdateEnabled = $false
+$script:PmpAppUpdateEnabled = $true
 $script:PmpAppRepo          = 'ProtonicCobra/PrecinctModPicker'
 
 # @{ Available; Latest; Url; Message }

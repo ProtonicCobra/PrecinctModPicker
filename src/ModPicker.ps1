@@ -15,6 +15,7 @@ if (-not ('PmpNative' -as [type])) {
 [Windows.Forms.Application]::EnableVisualStyles()
 Initialize-PmpData
 $script:Config = Get-PmpConfig
+$script:PmpSharedAssetsOn = [bool]$script:Config.SharedAssets
 $script:Title = 'Precinct Mod Picker'
 $script:TestMode = [bool]$ScreenshotDir
 
@@ -66,7 +67,8 @@ function New-Table([int]$Cols, [string[]]$Rows) {
     return $t
 }
 
-function New-Flow { New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $false; AutoSize = $false; Margin = (New-Object Windows.Forms.Padding(0)) } }
+# button rows wrap onto a second line in a narrow window (their table row must be 'auto')
+function New-Flow { New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $true; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; Margin = (New-Object Windows.Forms.Padding(0)) } }
 
 function New-Button([string]$Text, [int]$Width = 0) {
     $b = New-Ctl Button @{ Text = $Text; AutoSize = $true; Height = 28; Margin = (New-Object Windows.Forms.Padding(2, 2, 6, 2)) }
@@ -83,7 +85,10 @@ function New-Label([string]$Text) { New-Ctl Label @{ Text = $Text; AutoSize = $t
 # their container really has, so text rewraps when a window is resized instead of being cut off or wrapping early.
 function Update-WrapLabels($Ctl) {
     foreach ($c in $Ctl.Controls) {
-        if ($c -is [Windows.Forms.Label] -and $c.AutoSize -and $c.MaximumSize.Width -gt 0 -and $c.Parent) {
+        $wrapLabel = ($c -is [Windows.Forms.Label] -and $c.AutoSize -and $c.MaximumSize.Width -gt 0)
+        # an auto-sized row of buttons that may wrap: give it the same width limit, or it never wraps
+        $wrapFlow = ($c -is [Windows.Forms.FlowLayoutPanel] -and $c.AutoSize -and $c.WrapContents -and $c.Dock -eq 'None')
+        if (($wrapLabel -or $wrapFlow) -and $c.Parent) {
             $p = $c.Parent
             $w = $p.ClientSize.Width - $p.Padding.Horizontal - $c.Margin.Horizontal
             if ($p -is [Windows.Forms.ScrollableControl] -and $p.AutoScroll) { $w -= [Windows.Forms.SystemInformation]::VerticalScrollBarWidth }
@@ -140,7 +145,7 @@ function Show-Window {
 
 function Save-Shot($Window, [string]$Name) {
     if (-not $script:TestMode) { return }
-    $Window.TopMost = $true
+    $Window.TopMost = $true; $Window.BringToFront(); $Window.Activate()
     for ($i = 0; $i -lt 10; $i++) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
     $b = $Window.Bounds
     Write-TestLog "shot $Name : visible=$($Window.Visible) state=$($Window.WindowState) bounds=$b opacity=$($Window.Opacity)"
@@ -166,7 +171,7 @@ function Show-ApiKeyDialog {
     $dlg = New-Ctl Form @{ Text = 'Nexus Mods API key'; Size = (New-Object Drawing.Size(560, 300)); FormBorderStyle = 'FixedDialog'
         StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false; Font = $script:Form.Font }
     Enable-WrapLabels $dlg
-    $t = New-Table 1 @('auto', '26', '34', '*', '40')
+    $t = New-Table 1 @('auto', '26', '34', '*', 'auto')
     $info = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(520, 0)); Text = (
         "Paste your Nexus Mods personal API key (Nexus site > Settings > API Keys > Personal API Key).`n" +
         "It is checked with Nexus, then stored encrypted with Windows DPAPI in $($script:PmpDataDir) - only your Windows account can decrypt it.") }
@@ -377,7 +382,26 @@ function Set-ControlTheme($Ctl) {
     foreach ($child in $Ctl.Controls) { Set-ControlTheme $child }
 }
 
+# A window never larger than the screen it opens on (small laptop screens, 125-150% scaling).
+function Limit-WindowSize($Window) {
+    $wa = if ($script:TestScreen) { $script:TestScreen }   # self-test: pretend the screen is small
+        elseif ($script:Form -and $script:Form.IsHandleCreated) { [Windows.Forms.Screen]::FromControl($script:Form).WorkingArea }
+        else { [Windows.Forms.Screen]::PrimaryScreen.WorkingArea }
+    $maxW = $wa.Width - 16; $maxH = $wa.Height - 16
+    if ($Window.MinimumSize.Width -gt $maxW -or $Window.MinimumSize.Height -gt $maxH) {
+        $Window.MinimumSize = New-Object Drawing.Size([Math]::Min($Window.MinimumSize.Width, $maxW), [Math]::Min($Window.MinimumSize.Height, $maxH))
+    }
+    if ($Window.Width -gt $maxW -or $Window.Height -gt $maxH) {
+        $Window.Size = New-Object Drawing.Size([Math]::Min($Window.Width, $maxW), [Math]::Min($Window.Height, $maxH))
+    }
+}
+
 function Set-WindowTheme($Window) {
+    # every window of the app carries the app icon and fits on the screen
+    if ($Window -is [Windows.Forms.Form] -and $script:Form -and $Window -ne $script:Form) {
+        if ($script:Form.Icon) { $Window.Icon = $script:Form.Icon; $Window.ShowIcon = $true }
+        if (-not $Window.Visible) { Limit-WindowSize $Window }
+    }
     Set-ControlTheme $Window
     [PmpNative]::SetDarkTitleBar($Window, ($script:ThemeName -eq 'Dark'))
 }
@@ -391,11 +415,13 @@ function Set-Theme([string]$Name) {
     $script:Form.SuspendLayout()
     Set-WindowTheme $script:Form
     Update-TabStrip
+    if ($script:InstViewSettings) { Set-InstView $(if ($script:InstView) { $script:InstView } else { 'Settings' }) }
     Update-GameLabel
-    if ($script:OpenMenu) {
-        $script:OpenMenu.BackColor = $script:Pal.Surface; $script:OpenMenu.ForeColor = $script:Pal.Text
-        $script:OpenMenu.ShowImageMargin = $false
-        foreach ($mi in $script:OpenMenu.Items) { $mi.BackColor = $script:Pal.Surface; $mi.ForeColor = $script:Pal.Text }
+    foreach ($menu in @($script:OpenMenu, $script:InstMenu)) {
+        if (-not $menu) { continue }
+        $menu.BackColor = $script:Pal.Surface; $menu.ForeColor = $script:Pal.Text
+        $menu.ShowImageMargin = $false
+        foreach ($mi in $menu.Items) { $mi.BackColor = $script:Pal.Surface; $mi.ForeColor = $script:Pal.Text }
     }
     $script:Form.ResumeLayout()
     # repopulate: item colors depend on the theme, and toggling ShowGroups hides existing items
@@ -412,6 +438,26 @@ function Select-Tab([string]$Name) {
     $script:CurrentTab = $Name
     foreach ($k in $script:Pages.Keys) { $script:Pages[$k].Visible = ($k -eq $Name) }
     Update-TabStrip
+    if ($Name -eq 'Installed' -and -not $script:InstSplitSet) {
+        # sized once the page is on screen (hidden pages have no real size yet): list | details, description over settings
+        [Windows.Forms.Application]::DoEvents()
+        try {
+            $script:InstMainSplit.SplitterDistance = [int]($script:InstMainSplit.Width * 0.5)
+            $script:InstSplit.SplitterDistance = [Math]::Max(60, [int]($script:InstSplit.Height * 0.3))
+            $script:InstSplitSet = $true
+        } catch { }
+    }
+}
+
+# Tab titles stay on one line: the tab grows to fit its text (150 px at least).
+function Set-TabText([string]$Name, [string]$Text) {
+    $b = $script:TabButtons[$Name]
+    $b.Text = $Text
+    # measured in the bold font of the selected tab, so the width fits either way
+    $f = New-Object Drawing.Font('Segoe UI', 9.5, [Drawing.FontStyle]::Bold)
+    $w = [Windows.Forms.TextRenderer]::MeasureText($Text, $f).Width + 36
+    $f.Dispose()
+    $b.Parent.Width = [Math]::Max(150, $w)
 }
 
 function Update-TabStrip {
@@ -502,6 +548,7 @@ function Show-ModDetails {
     $script:ModSummary.SelectionStart = 0; $script:ModSummary.ScrollToCaret()
     $script:ModLink.Text = 'Open mod page on Nexus'
     $script:ModLink.Tag = (Get-NexusModPageUrl $m.ModId)
+    Update-EndorseButton
     $script:Picture.Image = $null
     if ($m.Thumbnail) {
         [Windows.Forms.Application]::DoEvents()
@@ -639,7 +686,7 @@ function Show-PreviewDialog($Plan, [hashtable]$Info) {
     $dlg = New-Ctl Form @{ Text = 'Install preview'; Size = (New-Object Drawing.Size(1040, 500)); StartPosition = 'CenterParent'
         MinimizeBox = $false; Font = $script:Form.Font; MinimumSize = (New-Object Drawing.Size(600, 320)) }
     Enable-WrapLabels $dlg
-    $t = New-Table 2 @('34', 'auto', '*', '42')
+    $t = New-Table 2 @('34', 'auto', '*', 'auto')
     [void]$t.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('AutoSize')))
     [void]$t.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 100)))
     $nameBox = New-Ctl TextBox @{ Dock = 'Fill'; Text = $Info.Name }
@@ -747,6 +794,49 @@ function Show-InstallPreview([string]$Archive, [hashtable]$Info) {
     if ($e) { Invoke-PostInstallChecks $e }
 }
 
+# ---------------------------------------------------------------- endorsements
+
+$script:Endorsements = $null   # mod id -> 'Endorsed' | 'Abstained'; $null = not loaded yet
+
+# Loads your endorsements once (saved for an hour). Without an API key there is nothing to load.
+function Get-EndorsementMap {
+    $key = Get-PmpApiKey
+    if (-not $key) { $script:Endorsements = $null; return @{} }
+    # a different key (another account) means other endorsements
+    $switched = $false
+    if ($script:EndorseKey -ne $key) { $switched = [bool]$script:EndorseKey; $script:Endorsements = $null; $script:EndorseKey = $key }
+    if ($null -ne $script:Endorsements) { return $script:Endorsements }
+    try { $script:Endorsements = Get-NexusEndorsements $key -Refresh:$switched } catch { $script:Endorsements = @{}; Set-Status "Could not read your endorsements: $($_.Exception.Message)" }
+    return $script:Endorsements
+}
+
+function Get-EndorseText([int]$ModId) {
+    if ($ModId -and (Get-EndorsementMap)[$ModId] -eq 'Endorsed') { return 'Endorsed - withdraw' }
+    return 'Endorse'
+}
+
+function Update-EndorseButton {
+    $m = $script:CurrentMod
+    $script:EndorseButton.Enabled = [bool]$m
+    $script:EndorseButton.Text = if ($m) { Get-EndorseText $m.ModId } else { 'Endorse' }
+}
+
+# Endorses the mod on Nexus, or withdraws the endorsement when it is already endorsed.
+function Invoke-Endorse([int]$ModId, [string]$Version, [string]$Name) {
+    if (-not $ModId) { return }
+    $key = Get-ApiKeyOrAsk
+    if (-not $key) { return }
+    $map = Get-EndorsementMap
+    $endorse = ($map[$ModId] -ne 'Endorsed')
+    Invoke-Busy $(if ($endorse) { "Endorsing $Name on Nexus..." } else { "Withdrawing your endorsement of $Name..." }) {
+        $st = Set-NexusEndorsement $ModId $Version $endorse $key
+        if ($null -eq $script:Endorsements) { $script:Endorsements = @{} }
+        $script:Endorsements[$ModId] = $st
+        Set-Status $(if ($st -eq 'Endorsed') { "You endorsed $Name. Thanks for supporting the author!" } else { "Your endorsement of $Name was withdrawn." })
+    }
+    Update-EndorseButton
+}
+
 # ---------------------------------------------------------------- mod updates
 
 $script:ModUpdates = @{}
@@ -829,7 +919,7 @@ function Invoke-RefreshInstallFolder {
         return
     }
     $dlg = New-Dialog 'Refresh install folder' 900 600
-    $t = New-Table 1 @('auto', '*', 'auto', '150', '42')
+    $t = New-Table 1 @('auto', '*', 'auto', '150', 'auto')
     $intro = New-Note ("Mods found in the loader folders ($($script:PmpScanDirs -join ', ')) that are not in the list yet. " +
         'Ticked ones are added; nothing in the game folder is changed. A mod matched to Nexus gets update checks and requirements. ' +
         'Its settings in UserData are not included.') 860
@@ -885,6 +975,10 @@ function Invoke-RefreshInstallFolder {
 }
 
 # ---------------------------------------------------------------- Mod settings (config editor)
+#
+# The editor works on a context (hashtable), so the Mod settings dialog and the Installed tab each have their own:
+#   Pages, Page, Combo (page picker, Installed tab only), PathLabel, Warn, Panel, Controls (line -> control),
+#   Original (line -> value), Settings, TextBox, OriginalText, Tip, Buttons, Empty (text when there are no pages)
 
 # Pages: one per MelonLoader category, one per BepInEx config file, one per other UserData config file.
 function Get-ConfigPages {
@@ -905,46 +999,54 @@ function Get-ConfigPages {
     return , $pages
 }
 
-function Get-ConfigChanges {
-    $c = $script:Cfg; $out = @{}
-    if (-not $c -or -not $c.Page -or $c.Page.File.Kind -eq 'Text') { return $out }
-    foreach ($ln in $c.Controls.Keys) {
-        $ctl = $c.Controls[$ln]
+# The pages that belong to one installed mod.
+function Get-ConfigPagesForMod($Entry) {
+    $keys = Get-PmpModNameKeys $Entry $script:AllMods
+    $out = New-Object System.Collections.ArrayList
+    foreach ($p in (Get-ConfigPages)) { if (Test-PmpConfigForMod $p.File $p.Section $Entry $keys) { [void]$out.Add($p) } }
+    return , $out
+}
+
+function Get-ConfigChanges($C) {
+    $out = @{}
+    if (-not $C -or -not $C.Page -or $C.Page.File.Kind -eq 'Text') { return $out }
+    foreach ($ln in $C.Controls.Keys) {
+        $ctl = $C.Controls[$ln]
         $v = if ($ctl -is [Windows.Forms.CheckBox]) { $(if ($ctl.Checked) { 'true' } else { 'false' }) } else { [string]$ctl.Text }
-        if ($v -cne [string]$c.Original[$ln]) { $out[$ln] = $v }
+        if ($v -cne [string]$C.Original[$ln]) { $out[$ln] = $v }
     }
     return $out
 }
 
-function Test-ConfigDirty {
-    $c = $script:Cfg
-    if (-not $c -or -not $c.Page) { return $false }
-    if ($c.Page.File.Kind -eq 'Text') { return ($c.TextBox -and $c.TextBox.Text -cne $c.OriginalText) }
-    return ((Get-ConfigChanges).Count -gt 0)
+function Test-ConfigDirty($C) {
+    if (-not $C -or -not $C.Page) { return $false }
+    if ($C.Page.File.Kind -eq 'Text') { return ($C.TextBox -and $C.TextBox.Text -cne $C.OriginalText) }
+    return ((Get-ConfigChanges $C).Count -gt 0)
 }
 
 # Save, discard or stay when leaving a page with unsaved changes. Returns $false to stay.
-function Confirm-ConfigLeave {
-    if (-not (Test-ConfigDirty)) { return $true }
-    $a = Show-Msg "Save the changes to '$($script:Cfg.Page.Title.Trim())'?" 'Question' 'YesNoCancel'
+function Confirm-ConfigLeave($C) {
+    if (-not (Test-ConfigDirty $C)) { return $true }
+    $a = Show-Msg "Save the changes to '$($C.Page.Title.Trim())'?" 'Question' 'YesNoCancel'
     if ($a -eq 'Cancel') { return $false }
-    if ($a -eq 'Yes') { return (Save-ConfigPage) }
+    if ($a -eq 'Yes') { return (Save-ConfigPage $C) }
     return $true
 }
 
-function New-ConfigSettingRow($S) {
-    $row = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $false; Margin = (New-Object Windows.Forms.Padding(0, 6, 0, 0)) }
-    $name = New-Ctl Label @{ Text = $S.Key; AutoSize = $false; Width = 240; Height = 24; TextAlign = 'MiddleLeft'; AutoEllipsis = $true
+function New-ConfigSettingRow($C, $S) {
+    # wraps to a second line in a narrow window instead of being cut off
+    $row = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $true; Margin = (New-Object Windows.Forms.Padding(0, 6, 0, 0)); Tag = 'fitwidth' }
+    $name = New-Ctl Label @{ Text = $S.Key; AutoSize = $false; Width = 220; Height = 24; TextAlign = 'MiddleLeft'; AutoEllipsis = $true
         Font = (New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)) }
     switch ($S.Type) {
         'Bool' { $ctl = New-Ctl CheckBox @{ Checked = ($S.Value -match '^(?i)true$'); Text = ''; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(3, 5, 3, 3)) } }
         'Enum' {
-            $ctl = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 260 }
+            $ctl = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 240 }
             $ctl.Items.AddRange([object[]]@($S.Allowed))
             if ($ctl.Items -notcontains $S.Value) { [void]$ctl.Items.Add($S.Value) }
             $ctl.SelectedItem = $S.Value
         }
-        default { $ctl = New-Ctl TextBox @{ Text = $S.Value; Width = $(if ($S.Type -in @('Int', 'Float')) { 140 } else { 380 }) } }
+        default { $ctl = New-Ctl TextBox @{ Text = $S.Value; Width = $(if ($S.Type -in @('Int', 'Float')) { 120 } else { 300 }) } }
     }
     $row.Controls.AddRange(@($name, $ctl))
     if ($S.Type -in @('Int', 'Float') -and $S.Min) { $row.Controls.Add((New-Note "$($S.Min) to $($S.Max)" 160)) }
@@ -955,128 +1057,192 @@ function New-ConfigSettingRow($S) {
         $row.Controls.Add($def)
     }
     $tip = "$($S.Key)" + $(if ($S.Default) { "`nDefault: $($S.Default)" } else { '' })
-    $script:Cfg.Tip.SetToolTip($name, $tip)
+    $C.Tip.SetToolTip($name, $tip)
     return @{ Row = $row; Control = $ctl }
 }
 
-function Show-ConfigPage($Page) {
-    $c = $script:Cfg
-    $c.Page = $Page; $c.Controls = @{}; $c.Original = @{}; $c.TextBox = $null
-    $panel = $c.Panel
+# Keeps setting rows, descriptions and the text editor as wide as the editor (they wrap instead of being cut off).
+function Update-ConfigPanelWidth($C) {
+    # the note's row is sized from the measured text (an auto-sized label in an auto row can end up 0 px high)
+    if ($C.Root -and $C.Root.ClientSize.Width -gt 100) {
+        $ww = $C.Root.ClientSize.Width - 12
+        $hh = 0
+        # in a very short editor the note gives its room to the settings (Save still warns when the game is running)
+        if ($C.WarnOn -and $C.Root.ClientSize.Height -ge 240) {
+            $hh = [Windows.Forms.TextRenderer]::MeasureText($C.Warn.Text, $C.Warn.Font, (New-Object Drawing.Size($ww, 0)), [Windows.Forms.TextFormatFlags]::WordBreak).Height + 6
+        }
+        if ($C.Root.RowStyles[1].Height -ne $hh) { $C.Root.RowStyles[1].Height = $hh }
+    }
+    $w = [Math]::Max(200, $C.Panel.ClientSize.Width - $C.Panel.Padding.Horizontal - 8)
+    foreach ($ctl in $C.Panel.Controls) {
+        if ($ctl -is [Windows.Forms.Label]) { $ctl.MaximumSize = New-Object Drawing.Size($w, 0) }
+        elseif ($ctl.Tag -eq 'fitwidth') { $ctl.MaximumSize = New-Object Drawing.Size($w, 0) }
+        elseif ($ctl -is [Windows.Forms.TextBox] -and $ctl.Multiline) { $ctl.Width = $w; $ctl.Height = [Math]::Max(150, $C.Panel.ClientSize.Height - 12) }
+    }
+}
+
+function Show-ConfigPage($C, $Page) {
+    $C.Page = $Page; $C.Controls = @{}; $C.Original = @{}; $C.TextBox = $null
+    $panel = $C.Panel
     $panel.SuspendLayout()
     foreach ($old in @($panel.Controls)) { $old.Dispose() }
     $panel.Controls.Clear()
-    $f = $Page.File
-    $c.PathLabel.Text = "$($f.Rel)" + $(if ($Page.Section) { "   [$($Page.Section)]" } else { '' })
-    if ($f.Kind -eq 'Text') {
-        $tb = New-Ctl TextBox @{ Multiline = $true; ScrollBars = 'Both'; WordWrap = $false; AcceptsTab = $true; Font = (New-Object Drawing.Font('Consolas', 9.5))
-            Width = [Math]::Max(400, $panel.ClientSize.Width - 30); Height = [Math]::Max(300, $panel.ClientSize.Height - 20) }
-        $tb.Text = ConvertTo-CrLf ([IO.File]::ReadAllText($f.Path))
-        $c.TextBox = $tb; $c.OriginalText = $tb.Text
-        $panel.Controls.Add($tb)
+    foreach ($b in $C.Buttons) { $b.Enabled = [bool]$Page }
+    if (-not $Page) {
+        $C.PathLabel.Text = ''
+        $panel.Controls.Add((New-Note $C.Empty 600))
     } else {
-        $settings = Read-PmpConfigSettings $f.Path $f.Kind
-        $c.Settings = $settings
-        $shown = @($settings | Where-Object { -not $Page.Section -or $_.Section -eq $Page.Section })
-        $lastSec = $null
-        foreach ($s in $shown) {
-            if (-not $Page.Section -and $s.Section -ne $lastSec) { $panel.Controls.Add((New-Header $s.Section)); $lastSec = $s.Section }
-            $r = New-ConfigSettingRow $s
-            $panel.Controls.Add($r.Row)
-            if ($s.Description) { $panel.Controls.Add((New-Note $s.Description 640)) }
-            $c.Controls[[string]$s.Line] = $r.Control
-            $c.Original[[string]$s.Line] = if ($s.Type -eq 'Bool') { $(if ($s.Value -match '^(?i)true$') { 'true' } else { 'false' }) } else { [string]$s.Value }
+        $f = $Page.File
+        $C.PathLabel.Text = "$($f.Rel)" + $(if ($Page.Section) { "   [$($Page.Section)]" } else { '' })
+        if ($f.Kind -eq 'Text') {
+            $tb = New-Ctl TextBox @{ Multiline = $true; ScrollBars = 'Both'; WordWrap = $false; AcceptsTab = $true; Font = (New-Object Drawing.Font('Consolas', 9.5)); Width = 400; Height = 300 }
+            $tb.Text = ConvertTo-CrLf ([IO.File]::ReadAllText($f.Path))
+            $C.TextBox = $tb; $C.OriginalText = $tb.Text
+            $panel.Controls.Add($tb)
+        } else {
+            $settings = Read-PmpConfigSettings $f.Path $f.Kind
+            $C.Settings = $settings
+            $shown = @($settings | Where-Object { -not $Page.Section -or $_.Section -eq $Page.Section })
+            $lastSec = $null
+            foreach ($s in $shown) {
+                if (-not $Page.Section -and $s.Section -ne $lastSec) { $panel.Controls.Add((New-Header $s.Section)); $lastSec = $s.Section }
+                $r = New-ConfigSettingRow $C $s
+                $panel.Controls.Add($r.Row)
+                if ($s.Description) { $panel.Controls.Add((New-Note $s.Description 600)) }
+                $C.Controls[[string]$s.Line] = $r.Control
+                $C.Original[[string]$s.Line] = if ($s.Type -eq 'Bool') { $(if ($s.Value -match '^(?i)true$') { 'true' } else { 'false' }) } else { [string]$s.Value }
+            }
+            if (-not $shown.Count) { $panel.Controls.Add((New-Note 'This file has no settings yet.')) }
         }
-        if (-not $shown.Count) { $panel.Controls.Add((New-Note 'This file has no settings yet.')) }
     }
+    Update-ConfigPanelWidth $C
     Set-ControlTheme $panel
     $panel.ResumeLayout()
     $panel.AutoScrollPosition = New-Object Drawing.Point(0, 0)
 }
 
 # Returns $true when saved (or nothing to save).
-function Save-ConfigPage {
-    $c = $script:Cfg
-    if (-not $c.Page) { return $true }
-    if (-not (Test-ConfigDirty)) { Set-Status 'No changes to save.'; return $true }
+function Save-ConfigPage($C) {
+    if (-not $C.Page) { return $true }
+    if (-not (Test-ConfigDirty $C)) { Set-Status 'No changes to save.'; return $true }
     if (Test-PmpGameRunning) {
         $a = Show-Msg ("The Precinct is running. MelonLoader and BepInEx write their settings files back when the game closes, " +
             "which would undo these changes.`n`nClose the game first, then save. Save anyway?") 'Warning' 'YesNo'
         if ($a -ne 'Yes') { return $false }
     }
     try {
-        $f = $c.Page.File
-        if ($f.Kind -eq 'Text') { $bk = Save-PmpConfigText $f.Path ($c.TextBox.Text -replace "`r`n", "`n") }
-        else { $bk = Save-PmpConfigSettings $f.Path $c.Settings (Get-ConfigChanges) }
+        $f = $C.Page.File
+        if ($f.Kind -eq 'Text') { $bk = Save-PmpConfigText $f.Path ($C.TextBox.Text -replace "`r`n", "`n") }
+        else { $bk = Save-PmpConfigSettings $f.Path $C.Settings (Get-ConfigChanges $C) }
         Set-Status "Saved $($f.Rel). The old file was backed up to $bk"
-        Show-ConfigPage $c.Page
+        Show-ConfigPage $C $C.Page
         return $true
     } catch { Show-Error $_; return $false }
+}
+
+# The editor's controls: [page picker] path, note, settings, buttons. Returns the context; .Root goes into a window.
+# WithPicker: a drop-down of pages above the settings (the Installed tab; the dialog has a list on the left instead).
+function New-ConfigEditor([switch]$WithPicker) {
+    $C = @{ Page = $null; Pages = @(); Tip = (New-Object Windows.Forms.ToolTip); Controls = @{}; Original = @{}
+        Empty = 'No settings found for this mod.' }
+    $root = New-Table 1 @('auto', '0', '*', 'auto')
+    $root.Padding = New-Object Windows.Forms.Padding(0)
+    $head = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $true; Dock = 'Fill'; Margin = (New-Object Windows.Forms.Padding(0)) }
+    if ($WithPicker) {
+        $C.Combo = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 260; Margin = (New-Object Windows.Forms.Padding(2, 3, 8, 2)); Tag = $C }
+        $head.Controls.Add($C.Combo)
+        $C.Combo.Add_SelectedIndexChanged({
+            $C = $this.Tag; $i = $this.SelectedIndex
+            if ($C.Busy -or $i -lt 0 -or ($C.Page -and $C.Pages[$i] -eq $C.Page)) { return }
+            if (-not (Confirm-ConfigLeave $C)) { $C.Busy = $true; $this.SelectedIndex = [array]::IndexOf(@($C.Pages), $C.Page); $C.Busy = $false; return }
+            try { Show-ConfigPage $C $C.Pages[$i] } catch { Show-Error $_ }
+        })
+    }
+    $C.PathLabel = New-Ctl Label @{ AutoSize = $true; Font = (New-Object Drawing.Font('Segoe UI', 9.5, [Drawing.FontStyle]::Bold)); Margin = (New-Object Windows.Forms.Padding(3, 6, 3, 2)) }
+    $head.Controls.Add($C.PathLabel)
+    $C.Warn = New-Ctl Label @{ Text = 'Close The Precinct before saving: the loaders write these files back when the game closes.'; AutoSize = $false; Dock = 'Fill'; Tag = 'dim'
+        Margin = (New-Object Windows.Forms.Padding(3, 2, 3, 2)) }
+    $C.Panel = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; FlowDirection = 'TopDown'; WrapContents = $false; AutoScroll = $true; Padding = (New-Object Windows.Forms.Padding(6, 0, 6, 6)); Tag = $C }
+    $C.Panel.Add_Resize({ Update-ConfigPanelWidth $this.Tag })
+    $bar = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $true; Dock = 'Fill'; Margin = (New-Object Windows.Forms.Padding(0, 4, 0, 0)) }
+    $save = New-Button 'Save' 90; $reload = New-Button 'Undo changes'; $openFile = New-Button 'Open file'; $openBk = New-Button 'Open backups'
+    foreach ($b in @($save, $reload, $openFile, $openBk)) { $b.Tag = $C }
+    $bar.Controls.AddRange(@($save, $reload, $openFile, $openBk))
+    $save.Add_Click({ [void](Save-ConfigPage $this.Tag) })
+    $reload.Add_Click({ $C = $this.Tag; if ($C.Page) { Show-ConfigPage $C $C.Page; Set-Status 'Changes undone (the file was read again).' } })
+    $openFile.Add_Click({ $C = $this.Tag; if ($C.Page) { Start-Process notepad.exe $C.Page.File.Path } })
+    $openBk.Add_Click({ $d = Get-PmpConfigBackupDir; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe $d })
+    $C.Buttons = @($save, $reload, $openFile)
+    $C.Bar = $bar
+    $root.Controls.Add($head, 0, 0); $root.Controls.Add($C.Warn, 0, 1); $root.Controls.Add($C.Panel, 0, 2); $root.Controls.Add($bar, 0, 3)
+    $C.Root = $root
+    $root.Tag = $C
+    $root.Add_Resize({ Update-ConfigPanelWidth $this.Tag })
+    return $C
+}
+
+# Fills the editor with pages and opens the first one (or Index).
+function Set-ConfigPages($C, $Pages, [int]$Index = 0) {
+    $C.Pages = @($Pages)
+    if ($C.Combo) {
+        $C.Busy = $true
+        $C.Combo.Items.Clear()
+        foreach ($p in $C.Pages) { [void]$C.Combo.Items.Add($p.Title.Trim()) }
+        $C.Combo.Visible = ($C.Pages.Count -gt 1)
+        if ($C.Pages.Count) { $C.Combo.SelectedIndex = [Math]::Min($Index, $C.Pages.Count - 1) }
+        $C.Busy = $false
+    }
+    $C.Warn.Visible = [bool]$C.Pages.Count; $C.WarnOn = [bool]$C.Pages.Count
+    Show-ConfigPage $C $(if ($C.Pages.Count) { $C.Pages[[Math]::Min($Index, $C.Pages.Count - 1)] } else { $null })
 }
 
 # Focus: a mod name; the first page whose name matches it is opened.
 function Show-ModConfigDialog([string]$Focus) {
     if (-not $script:TestMode -and -not (Assert-GameFolder)) { return }
     $dlg = New-Dialog 'Mod settings' 1040 700
-    $script:Cfg = @{ Page = $null; Tip = (New-Object Windows.Forms.ToolTip) }
-    $c = $script:Cfg
+    $dlg.MinimumSize = New-Object Drawing.Size(560, 400)
+    $C = New-ConfigEditor
+    $C.Empty = ("Nothing in UserData\MelonPreferences.cfg, BepInEx\config or UserData yet. Mods create their settings " +
+        'the first time the game runs with them installed: start The Precinct once, close it, then come back here.')
+    $script:Cfg = $C
     $split = New-Ctl SplitContainer @{ Dock = 'Fill'; FixedPanel = 'Panel1'; SplitterWidth = 6 }
     $left = New-Table 1 @('auto', '*')
-    $left.Controls.Add((New-Note 'Settings found in the game folder. A mod only has some after it ran once.' 290), 0, 0)
-    $c.List = New-Ctl ListBox @{ Dock = 'Fill'; IntegralHeight = $false; BorderStyle = 'FixedSingle' }
-    $left.Controls.Add($c.List, 0, 1)
+    $left.Controls.Add((New-Note 'Settings found in the game folder. A mod only has some after it ran once.' 280), 0, 0)
+    $C.List = New-Ctl ListBox @{ Dock = 'Fill'; IntegralHeight = $false; BorderStyle = 'FixedSingle'; Tag = $C }
+    $left.Controls.Add($C.List, 0, 1)
     $split.Panel1.Controls.Add($left)
-    $right = New-Table 1 @('auto', 'auto', '*', '42')
-    $c.PathLabel = New-Ctl Label @{ AutoSize = $true; Font = (New-Object Drawing.Font('Segoe UI', 10, [Drawing.FontStyle]::Bold)); Margin = (New-Object Windows.Forms.Padding(3, 4, 3, 2)) }
-    $c.Warn = New-Note '' 700
-    $c.Panel = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; FlowDirection = 'TopDown'; WrapContents = $false; AutoScroll = $true; Padding = (New-Object Windows.Forms.Padding(6, 0, 6, 6)) }
-    $bar = New-Flow
-    $save = New-Button 'Save' 90; $reload = New-Button 'Undo changes'; $openFile = New-Button 'Open file'; $openBk = New-Button 'Open backups'
+    $split.Panel2.Controls.Add($C.Root)
     $close = New-Button 'Close' 90; $close.DialogResult = 'Cancel'
-    $bar.Controls.AddRange(@($save, $reload, $openFile, $openBk, $close))
-    $right.Controls.Add($c.PathLabel, 0, 0); $right.Controls.Add($c.Warn, 0, 1); $right.Controls.Add($c.Panel, 0, 2); $right.Controls.Add($bar, 0, 3)
-    $split.Panel2.Controls.Add($right)
+    $C.Bar.Controls.Add($close)
     $dlg.Controls.Add($split)
     $dlg.CancelButton = $close
-    $c.Warn.Text = 'Settings are read when the game starts. Close The Precinct before saving: the loaders write these files back when it closes.'
 
-    $c.Pages = Get-ConfigPages
-    foreach ($p in $c.Pages) { [void]$c.List.Items.Add($p.Title) }
-    if (-not $c.Pages.Count) {
-        $c.PathLabel.Text = 'No mod settings found'
-        $c.Panel.Controls.Add((New-Note ("Nothing in UserData\MelonPreferences.cfg, BepInEx\config or UserData yet. Mods create their settings " +
-            'the first time the game runs with them installed: start The Precinct once, close it, then come back here.') 640))
-        foreach ($b in @($save, $reload, $openFile)) { $b.Enabled = $false }
-    }
-    $c.List.Add_SelectedIndexChanged({
-        $c = $script:Cfg
-        $i = $c.List.SelectedIndex
-        if ($i -lt 0 -or ($c.Page -and $c.Pages[$i] -eq $c.Page)) { return }
-        if (-not (Confirm-ConfigLeave)) { $c.List.SelectedIndex = [array]::IndexOf(@($c.Pages), $c.Page); return }
-        try { Show-ConfigPage $c.Pages[$i] } catch { Show-Error $_ }
-    })
-    $save.Add_Click({ [void](Save-ConfigPage) })
-    $reload.Add_Click({ if ($script:Cfg.Page) { Show-ConfigPage $script:Cfg.Page; Set-Status 'Changes undone (the file was read again).' } })
-    $openFile.Add_Click({ if ($script:Cfg.Page) { Start-Process notepad.exe $script:Cfg.Page.File.Path } })
-    $openBk.Add_Click({ $d = Get-PmpConfigBackupDir; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe $d })
-    $dlg.Add_FormClosing({ param($s, $e) if (-not (Confirm-ConfigLeave)) { $e.Cancel = $true } })
-    $c.Split = $split
-    $dlg.Add_Shown({ try { $script:Cfg.Split.SplitterDistance = 300 } catch { } })
-
-    if ($c.Pages.Count) {
-        $idx = 0
-        if ($Focus) {
-            $fk = Get-PmpNameKey $Focus
-            for ($i = 0; $i -lt $c.Pages.Count; $i++) {
-                $pk = Get-PmpNameKey $(if ($c.Pages[$i].Section) { $c.Pages[$i].Section } else { [IO.Path]::GetFileNameWithoutExtension($c.Pages[$i].File.Path) })
-                if ($fk -and $pk -and ($pk.Contains($fk) -or $fk.Contains($pk))) { $idx = $i; break }
-            }
+    $pages = Get-ConfigPages
+    foreach ($p in $pages) { [void]$C.List.Items.Add($p.Title) }
+    $idx = 0
+    if ($Focus -and $pages.Count) {
+        $fk = Get-PmpNameKey $Focus
+        for ($i = 0; $i -lt $pages.Count; $i++) {
+            $pk = Get-PmpNameKey $(if ($pages[$i].Section) { $pages[$i].Section } else { [IO.Path]::GetFileNameWithoutExtension($pages[$i].File.Path) })
+            if (Test-PmpNameKeyMatch $fk $pk) { $idx = $i; break }
         }
-        $c.List.SelectedIndex = $idx
     }
-    if ($script:TestMode) { Write-TestLog "mod settings: $($c.Pages.Count) page(s): $(@($c.Pages | ForEach-Object { $_.Title.Trim() }) -join '; ')" }
+    Set-ConfigPages $C $pages $idx
+    if ($pages.Count) { $C.Busy = $true; $C.List.SelectedIndex = $idx; $C.Busy = $false }
+    $C.List.Add_SelectedIndexChanged({
+        $C = $this.Tag; $i = $this.SelectedIndex
+        if ($C.Busy -or $i -lt 0 -or ($C.Page -and $C.Pages[$i] -eq $C.Page)) { return }
+        if (-not (Confirm-ConfigLeave $C)) { $C.Busy = $true; $this.SelectedIndex = [array]::IndexOf(@($C.Pages), $C.Page); $C.Busy = $false; return }
+        try { Show-ConfigPage $C $C.Pages[$i] } catch { Show-Error $_ }
+    })
+    $dlg.Add_FormClosing({ param($s, $e) if (-not (Confirm-ConfigLeave $script:Cfg)) { $e.Cancel = $true } })
+    $C.Split = $split
+    $dlg.Add_Shown({ try { $script:Cfg.Split.SplitterDistance = [Math]::Min(300, [int]($script:Cfg.Split.Width * 0.35)) } catch { } })
+    if ($script:TestMode) { Write-TestLog "mod settings: $($pages.Count) page(s): $(@($pages | ForEach-Object { $_.Title.Trim() }) -join '; ')" }
     [void](Show-DialogOrShot $dlg 'modsettings')
     $script:Cfg = $null
+    # the Installed tab may show the same file: read it again
+    if ($script:InstCfg -and $script:InstCfg.Page) { try { Show-ConfigPage $script:InstCfg $script:InstCfg.Page } catch { } }
 }
 
 # ---------------------------------------------------------------- Installed tab
@@ -1108,7 +1274,8 @@ function Update-InstalledList {
     }
     $lv.EndUpdate()
     $nUpd = @($script:ModUpdates.Values | Where-Object { $_.State -eq 'Update' }).Count
-    $script:TabButtons['Installed'].Text = "Installed ($($lv.Items.Count))" + $(if ($nUpd) { " - $nUpd update(s)" } else { '' })
+    $updText = if ($nUpd -eq 1) { ' - 1 update' } elseif ($nUpd) { " - $nUpd updates" } else { '' }
+    Set-TabText 'Installed' "Installed ($($lv.Items.Count))$updText"
     Update-InstalledDetails
 }
 
@@ -1118,8 +1285,15 @@ function Update-InstalledDetails {
     $script:UninstallButton.Enabled = [bool]$e
     $u = if ($e) { $script:ModUpdates[[string]$e.Id] } else { $null }
     $script:UpdateButton.Enabled = [bool]($u -and $u.State -eq 'Update')
-    if (-not $e) { $script:InstFiles.Text = ''; $script:ToggleButton.Text = 'Disable'; return }
+    if (-not $e) {
+        $script:InstFiles.Text = ''; $script:ToggleButton.Text = 'Disable'
+        $script:InstTitle.Text = 'Select a mod'; $script:InstLink.Text = ''; $script:InstDesc.Text = ''; $script:InstPicture.Image = $null
+        $script:InstShownId = $null; Update-CompactLayout
+        $script:InstCfg.Empty = 'Select a mod to see its settings.'; Set-ConfigPages $script:InstCfg @()
+        return
+    }
     $script:ToggleButton.Text = if ($e.Enabled) { 'Disable' } else { 'Enable' }
+    Show-InstalledMod $e $u
     $g = $script:Config.GamePath
     $lines = @("Installed from: $($e.FileName)")
     if ($u -and $u.Note) { $lines += "Update check: $($u.Note)" }
@@ -1132,6 +1306,53 @@ function Update-InstalledDetails {
     }
     if (@($e.Backups).Count) { $lines += ''; $lines += 'Backed up (restored on uninstall):'; foreach ($b in @($e.Backups)) { $lines += "  $($b.Path)" } }
     $script:InstFiles.Text = $lines -join "`r`n"
+}
+
+# Picture, title, Nexus link and description of an installed mod; its settings below (read again only for another mod).
+function Show-InstalledMod($E, $U) {
+    $m = if ([int]$E.ModId) { $script:AllMods | Where-Object { $_.ModId -eq [int]$E.ModId } | Select-Object -First 1 } else { $null }
+    $script:InstTitle.Text = "$($E.Name)" + $(if ($E.Version) { "   v$($E.Version)" } else { '' }) + $(if ($m -and $m.Author) { "   by $($m.Author)" } else { '' })
+    if ([int]$E.ModId) { $script:InstLink.Text = 'Open mod page on Nexus'; $script:InstLink.Tag = Get-NexusModPageUrl ([int]$E.ModId) }
+    else { $script:InstLink.Text = ''; $script:InstLink.Tag = $null }
+    $lines = @()
+    $state = if (-not $E.Enabled) { 'Disabled' } else { 'Enabled' }
+    $lines += "$state.  Installed $($E.InstalledAt) from $($E.FileName)."
+    if ($U -and $U.State -eq 'Update') { $lines += "Update available: $($U.Note)" }
+    $lines += ''
+    if ($m) {
+        $lines += $m.Summary
+        if ($m.Description) { $lines += ''; $lines += ('-' * 40); $lines += ''; $lines += $m.Description }
+    } elseif ([int]$E.ModId) {
+        $lines += 'The description appears once the Nexus mod list has loaded.'
+    } else {
+        $lines += 'This mod was not installed from Nexus (installed from a file or found in the game folder), so there is no description.'
+    }
+    $script:InstDesc.Text = ConvertTo-CrLf ($lines -join "`n")
+    if ($script:InstShownId -eq $E.Id) { return }
+    $script:InstShownId = $E.Id
+    $script:InstPicture.Image = $null
+    if ($m -and $m.Thumbnail) {
+        [Windows.Forms.Application]::DoEvents()
+        try { $script:InstPicture.Image = Get-PmpImage $m.Thumbnail } catch { }
+    }
+    Update-CompactLayout
+    $script:InstCfg.Empty = ("No settings found for $($E.Name). Mods create their settings the first time the game runs with them; " +
+        "if it has run and nothing shows here, look under Mod settings... (all settings) - the file may have a different name.")
+    try { Set-ConfigPages $script:InstCfg (Get-ConfigPagesForMod $E) } catch { Set-ConfigPages $script:InstCfg @() }
+}
+
+# "Settings" or "Files" below the description.
+function Set-InstView([string]$View) {
+    $script:InstView = $View
+    if ($View -eq 'Settings') { Update-ConfigPanelWidth $script:InstCfg }
+    $script:InstCfg.Root.Visible = ($View -eq 'Settings')
+    $script:InstFiles.Visible = ($View -eq 'Files')
+    foreach ($b in @($script:InstViewSettings, $script:InstViewFiles)) {
+        $on = ($b.Text -eq $View)
+        $b.Font = New-Object Drawing.Font('Segoe UI', 9, $(if ($on) { [Drawing.FontStyle]::Bold } else { [Drawing.FontStyle]::Regular }))
+        $b.ForeColor = if ($on) { $script:Pal.Text } else { $script:Pal.Dim }
+        $b.BackColor = if ($on) { $script:Pal.Surface } else { $script:Pal.Back }
+    }
 }
 
 function Invoke-Toggle {
@@ -1189,14 +1410,18 @@ function New-Dialog([string]$Text, [int]$W, [int]$H, [bool]$Sizable = $true) {
 # Shows a dialog modally; in self-test mode it is shown, captured and closed instead.
 function Show-DialogOrShot($Dialog, [string]$ShotName) {
     Set-WindowTheme $Dialog
-    if ($script:TestMode) { $Dialog.Show($script:Form); Save-Shot $Dialog "$ShotName-$($script:ThemeName)"; $Dialog.Close(); $Dialog.Dispose(); return 'Cancel' }
+    if ($script:TestMode) {
+        $Dialog.Show($script:Form); [Windows.Forms.Application]::DoEvents()
+        if ($script:TestScreen) { Write-TestLog "$ShotName on a small screen: $($Dialog.Width)x$($Dialog.Height)" }
+        Save-Shot $Dialog "$ShotName$($script:ShotSuffix)-$($script:ThemeName)"; $Dialog.Close(); $Dialog.Dispose(); return 'Cancel'
+    }
     $r = $Dialog.ShowDialog($script:Form)
     $Dialog.Dispose()
     return [string]$r
 }
 
 function New-Header([string]$Text) {
-    $l = New-Ctl Label @{ Text = $Text; AutoSize = $true; Font = (New-Object Drawing.Font('Segoe UI', 10.5, [Drawing.FontStyle]::Bold)); Margin = (New-Object Windows.Forms.Padding(0, 14, 0, 4)) }
+    $l = New-Ctl Label @{ Text = $Text; AutoSize = $true; MaximumSize = (New-Object Drawing.Size(580, 0)); Font = (New-Object Drawing.Font('Segoe UI', 10.5, [Drawing.FontStyle]::Bold)); Margin = (New-Object Windows.Forms.Padding(0, 14, 0, 4)) }
     return $l
 }
 
@@ -1243,10 +1468,14 @@ function Invoke-PortableToggle {
     if ($script:SetLoading) { return }
     $want = $script:Set.Portable.Checked
     $msg = if ($want) {
-        "Turn on portable mode?`n`nYour settings, API key, backups and installed-mod list are copied to:`n$($script:PmpPortableDir)`n`n" +
-        "The app then restarts and keeps everything in that folder. The API key only works for this Windows account - on another PC you will be asked for it again."
+        $(if (Test-Path -LiteralPath $script:PmpPortableDir) {
+            "Turn on portable mode?`n`nYour data was already moved to:`n$($script:PmpPortableDir)`n`nNothing is moved again; the app restarts and uses that folder."
+        } else {
+            "Turn on portable mode?`n`nYour settings, API key, backups and installed-mod list are moved (not copied) to:`n$($script:PmpPortableDir)`n`n" +
+            "The app then restarts and keeps everything in that folder. The API key only works for this Windows account - on another PC you will be asked for it again."
+        })
     } else {
-        "Turn off portable mode?`n`nThe data is copied back to:`n$($script:PmpRoamingDir)`n`nThe portable folder is renamed (not deleted) and the app restarts."
+        "Turn off portable mode?`n`nThe data is moved back to:`n$($script:PmpRoamingDir)`n`nThe portable folder is removed once it is empty, and the app restarts."
     }
     if ((Show-Msg $msg 'Question' 'OKCancel') -ne 'OK') { $script:SetLoading = $true; $script:Set.Portable.Checked = -not $want; $script:SetLoading = $false; return }
     try {
@@ -1261,6 +1490,57 @@ function Invoke-PortableToggle {
     $script:Form.Close()
 }
 
+# ---------------------------------------------------------------- Shared asset files (draft)
+
+function Update-AssetInfo {
+    if (-not $script:Set) { return }
+    $i = Get-PmpAssetStoreInfo
+    $mods = @((Get-PmpManifest) | Where-Object { @(Get-PmpEntryAssets $_).Count }).Count
+    $script:Set.AssetInfo.Text = "Backup store: $($i.Files) file(s), $(Format-PmpSize $i.Bytes); $($i.Originals) original game file(s) saved; $mods installed mod(s) replace asset files."
+}
+
+# Looks for asset files a game update or verify put back. Quiet at startup unless something was replaced.
+function Invoke-AssetCheck([switch]$Manual) {
+    $g = $script:Config.GamePath
+    if (-not (Test-PmpGameFolder $g)) { if ($Manual) { [void](Assert-GameFolder) }; return }
+    $hasAssets = @((Get-PmpManifest) | Where-Object { @(Get-PmpEntryAssets $_).Count }).Count
+    if (-not $hasAssets) { if ($Manual) { Show-Msg 'No installed mod replaces shared asset files, so there is nothing to check.' 'Information' | Out-Null }; return }
+    Set-Status 'Checking shared asset files...'
+    [Windows.Forms.Application]::DoEvents()
+    $res = Test-PmpSharedAssets $g
+    $bad = @($res | Where-Object { $_.State -ne 'OK' })
+    if ($script:TestMode) { Write-TestLog "asset check: $($res.Count) file(s), $($bad.Count) replaced or missing" }
+    if (-not $bad.Count) {
+        Set-Status "Shared asset files: all $($res.Count) are the mods' copies."
+        if ($Manual) { Show-Msg "All $($res.Count) asset file(s) replaced by your mods are still the mods' copies." 'Information' | Out-Null }
+        return
+    }
+    $list = ($bad | ForEach-Object { "  $($_.Path)   ($($_.Entry.Name))" + $(if ($_.State -eq 'Missing') { ' - missing' } else { '' }) }) -join "`n"
+    $why = if (@($bad | Where-Object GameUpdated).Count) { 'The game was updated or its files were verified, so Steam put its own files back.' } else { "These files are no longer the mods' copies (a game update, a file check or another tool changed them)." }
+    $msg = "$why`n`n$list`n`nThe new game files were saved as the originals.`n`n" +
+        "Yes: put the mods' copies back. Mods made for an older game version can break the game; check the mod pages first.`n" +
+        "No: keep the game's files and disable these mods.`nCancel: decide later (asked again next start)."
+    $a = Show-Msg $msg 'Warning' 'YesNoCancel'
+    try {
+        if ($a -eq 'Yes') { $n = Restore-PmpModAssets $g $bad; Set-Status "Put back $n mod asset file(s)." }
+        elseif ($a -eq 'No') {
+            foreach ($id in @($bad | ForEach-Object { $_.Entry.Id } | Select-Object -Unique)) { [void](Set-PmpModEnabled $g $id $false) }
+            Set-Status 'Kept the game''s asset files and disabled the mods that replaced them.'
+        }
+    } catch { Show-Error $_ }
+    Update-InstalledList
+}
+
+function Invoke-RestoreAssetOriginals {
+    if (-not (Assert-GameFolder)) { return }
+    $mods = @((Get-PmpManifest) | Where-Object { $_.Enabled -and @(Get-PmpEntryAssets $_).Count })
+    if (-not $mods.Count) { Show-Msg 'No enabled mod replaces shared asset files: the game already has its original files.' 'Information' | Out-Null; return }
+    $names = ($mods | ForEach-Object { "  $($_.Name)" }) -join "`n"
+    if ((Show-Msg "Put the game's original asset files back? These mods are disabled (enable them again any time):`n`n$names" 'Question' 'OKCancel') -ne 'OK') { return }
+    try { $done = Restore-PmpAssetOriginals $script:Config.GamePath; Set-Status "Restored the original asset files; disabled $(@($done).Count) mod(s)." } catch { Show-Error $_ }
+    Update-InstalledList
+}
+
 function Show-SettingsDialog {
     $dlg = New-Dialog 'Settings' 660 720
     $script:SetDialog = $dlg
@@ -1268,19 +1548,25 @@ function Show-SettingsDialog {
     $s = @{}
     # account
     $s.Account = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(580, 0)); Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 4)) }
-    $f1 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $false; Margin = (New-Object Windows.Forms.Padding(0)) }
+    $f1 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $true; Margin = (New-Object Windows.Forms.Padding(0)) }
     $setKey = New-Button 'Set API key...'; $s.RemoveKey = New-Button 'Remove saved key'
     $f1.Controls.AddRange(@($setKey, $s.RemoveKey))
     # nxm
     $s.Nxm = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(580, 0)); Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
     $s.Prev = New-Note ''
-    $f2 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $false; Margin = (New-Object Windows.Forms.Padding(0)) }
+    $f2 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $true; Margin = (New-Object Windows.Forms.Padding(0)) }
     $s.Register = New-Button 'Register this app'; $s.Unregister = New-Button 'Restore previous handler'
     $f2.Controls.AddRange(@($s.Register, $s.Unregister))
     # storage
     $s.Portable = New-Ctl CheckBox @{ Text = 'Portable mode - keep settings, API key, backups and the mod list next to the app'; AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
     $s.DataDir = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(580, 0)); Margin = (New-Object Windows.Forms.Padding(0, 4, 0, 2)) }
     $openData = New-Button 'Open data folder'
+    # shared assets
+    $s.Assets = New-Ctl CheckBox @{ Text = 'Back up and track shared asset files that mods replace'; AutoSize = $true; Checked = [bool]$script:Config.SharedAssets; Margin = (New-Object Windows.Forms.Padding(0, 2, 0, 2)) }
+    $s.AssetInfo = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(580, 0)); Margin = (New-Object Windows.Forms.Padding(0, 4, 0, 2)) }
+    $f4 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $true; Margin = (New-Object Windows.Forms.Padding(0)) }
+    $assetCheck = New-Button 'Check asset files now'; $assetRestore = New-Button 'Restore original asset files'; $assetOpen = New-Button 'Open asset backups'
+    $f4.Controls.AddRange(@($assetCheck, $assetRestore, $assetOpen))
     # loaders
     $s.MelonLoader = New-Ctl Label @{ AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(0, 4, 0, 0)) }
     $s.BepInEx = New-Ctl Label @{ AutoSize = $true; Margin = (New-Object Windows.Forms.Padding(0, 8, 0, 0)) }
@@ -1294,7 +1580,14 @@ function Show-SettingsDialog {
         (New-Header 'nxm:// download links'), $s.Nxm, $s.Prev, $f2,
         (New-Note "Free Nexus accounts can only download through 'Mod Manager Download' (nxm://) links. When this app handles them, links for other games still go to the previous handler (e.g. Vortex)."),
         (New-Header 'Storage'), $s.Portable, $s.DataDir, $openData,
-        (New-Note 'Switching copies your data over and restarts the app. Put the exe in a folder you can write to (not Program Files).'),
+        (New-Note 'Switching moves your data over (nothing is left behind or copied twice) and restarts the app. Put the exe in a folder you can write to (not Program Files).'),
+        (New-Header 'Shared asset files (draft)'), $s.Assets,
+        (New-Note ('For mods that replace the game''s own asset files (Precinct_Data\sharedassets*.assets, resources.assets, .resS, level files, bundles) ' +
+            'instead of adding a DLL. The originals and each mod''s copies are kept once each in a backup store, however many mods use them. ' +
+            'Disable puts the original back, Enable the mod''s copy, and uninstall restores the original. When a game update or "Verify integrity of game files" ' +
+            'puts the game''s files back, the app notices, saves the new originals and asks whether to re-apply the mods. ' +
+            'Applies to mods installed while this is on.')),
+        $s.AssetInfo, $f4,
         (New-Header 'Mod loaders'),
         (New-Note 'These links open the official pages in your browser; nothing is downloaded by this app. Use one loader only, and pick the Unity IL2CPP x64 build for The Precinct.'),
         $s.MelonLoader)
@@ -1313,7 +1606,7 @@ function Show-SettingsDialog {
     $items += New-Note ("Like Nexus, a mod counts as out of date when Nexus lists a newer version or a newer file was uploaded after you installed it. " +
         'This uses the saved mod list, and asks Nexus only about mods that changed (at most 10 per check).')
     $s.AppUpd = New-Ctl CheckBox @{ Text = 'Check for new versions of Precinct Mod Picker once a day'; AutoSize = $true; Checked = [bool]$script:Config.CheckAppUpdates; Margin = (New-Object Windows.Forms.Padding(0, 6, 0, 2)) }
-    $f3 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $false; Margin = (New-Object Windows.Forms.Padding(0)) }
+    $f3 = New-Ctl FlowLayoutPanel @{ AutoSize = $true; WrapContents = $true; Margin = (New-Object Windows.Forms.Padding(0)) }
     $appCheck = New-Button 'Check for program update'
     $s.AppPage = New-Link 'Releases page' "https://github.com/$($script:PmpAppRepo)/releases"
     $s.AppPage.Margin = New-Object Windows.Forms.Padding(8, 8, 0, 0)
@@ -1344,6 +1637,11 @@ function Show-SettingsDialog {
     $s.ModUpd.Add_CheckedChanged({ $script:Config.CheckModUpdates = $script:Set.ModUpd.Checked; Save-PmpConfig $script:Config })
     $s.AppUpd.Add_CheckedChanged({ $script:Config.CheckAppUpdates = $script:Set.AppUpd.Checked; Save-PmpConfig $script:Config })
     $appCheck.Add_Click({ Invoke-AppUpdateCheck -Manual })
+    $s.Assets.Add_CheckedChanged({ $script:Config.SharedAssets = $script:Set.Assets.Checked; $script:PmpSharedAssetsOn = $script:Config.SharedAssets; Save-PmpConfig $script:Config; Update-AssetInfo })
+    $assetCheck.Add_Click({ Invoke-AssetCheck -Manual; Update-AssetInfo })
+    $assetRestore.Add_Click({ Invoke-RestoreAssetOriginals; Update-AssetInfo })
+    $assetOpen.Add_Click({ $d = Get-PmpAssetStoreDir; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe $d })
+    Update-AssetInfo
     $s.AppUpd.Enabled = $script:PmpAppUpdateEnabled
 
     [void](Show-DialogOrShot $dlg 'settings')
@@ -1443,7 +1741,7 @@ function Invoke-ConflictFix {
 function Show-ConflictsDialog([string]$FocusId) {
     if (-not (Assert-GameFolder)) { return }
     $dlg = New-Dialog 'Conflicts' 940 620
-    $t = New-Table 1 @('auto', '*', '24', '170', '44')
+    $t = New-Table 1 @('auto', '*', '24', '170', 'auto')
     $help = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(880, 0)); Margin = (New-Object Windows.Forms.Padding(3, 3, 3, 6))
         Text = 'Checks installed mods for files that more than one mod writes, the same mod installed twice, duplicate DLL assemblies (also ones this app did not install) and mod loader problems.' }
     $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
@@ -1554,7 +1852,7 @@ function Select-BrowseMod([int]$ModId) {
 
 function Show-RequirementsDialog($Mods, [string]$Title = 'Requirements') {
     $dlg = New-Dialog $Title 980 580
-    $t = New-Table 1 @('auto', '*', '150', '44')
+    $t = New-Table 1 @('auto', '*', '150', 'auto')
     $help = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(920, 0)); Margin = (New-Object Windows.Forms.Padding(3, 3, 3, 6))
         Text = "What the mod page on Nexus lists under Requirements: other Nexus mods and off-site downloads (such as the mod loader). Nexus mods are checked against what this app installed; loaders against the game folder." }
     $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
@@ -1634,7 +1932,9 @@ function Invoke-PlayGame {
 })
 
 $script:Form = New-Ctl Form @{ Text = $script:Title; Size = (New-Object Drawing.Size(1200, 780)); StartPosition = 'CenterScreen'
-    MinimumSize = (New-Object Drawing.Size(900, 560)); Font = (New-Object Drawing.Font('Segoe UI', 9)) }
+    MinimumSize = (New-Object Drawing.Size(760, 480)); Font = (New-Object Drawing.Font('Segoe UI', 9)) }
+Limit-WindowSize $script:Form
+Enable-WrapLabels $script:Form
 if ($script:TestMode) {
     $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $script:Form.StartPosition = 'Manual'; $script:Form.Location = New-Object Drawing.Point(($wa.X + 20), ($wa.Y + 20))
@@ -1688,7 +1988,7 @@ foreach ($k in @('Browse', 'Installed')) {
 $script:CurrentTab = 'Browse'
 
 # --- Browse tab
-$bt = New-Table 1 @('38', '*')
+$bt = New-Table 1 @('auto', '*')
 $sf = New-Flow
 $script:SearchBox = New-Ctl TextBox @{ Width = 280; Margin = (New-Object Windows.Forms.Padding(2, 6, 10, 2)) }
 $script:AdultCheck = New-Ctl CheckBox @{ Text = 'Show adult content'; AutoSize = $true; Checked = [bool]$script:Config.ShowAdult; Margin = (New-Object Windows.Forms.Padding(2, 7, 10, 2)) }
@@ -1706,7 +2006,7 @@ $script:ModList = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSe
 Add-Columns $script:ModList @('Name', 240, 'Author', 110, 'Version', 60, 'Endorse', 58, 'Downloads', 72, 'Updated', 80, 'Loader', 85)
 $split.Panel1.Controls.Add($script:ModList)
 
-$rt = New-Table 1 @('190', '30', '22', '*', '40')
+$rt = New-Table 1 @('190', '30', '22', '*', 'auto')
 $script:Picture = New-Ctl PictureBox @{ Dock = 'Fill'; SizeMode = 'Zoom'; BackColor = [Drawing.Color]::FromArgb(32, 32, 36) }
 $script:ModTitle = New-Ctl Label @{ Dock = 'Fill'; Font = (New-Object Drawing.Font('Segoe UI', 11, [Drawing.FontStyle]::Bold)); AutoEllipsis = $true; Text = 'Select a mod' }
 $script:ModLink = New-Ctl LinkLabel @{ Dock = 'Fill'; Text = '' }
@@ -1723,11 +2023,12 @@ $installBtn = New-Button 'Install selected file'
 $installBtn.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
 $filePageBtn = New-Button 'Open file page on Nexus'
 $reqBtn = New-Button 'Requirements...'
-$bf.Controls.AddRange(@($installBtn, $filePageBtn, $reqBtn))
+$script:EndorseButton = New-Button 'Endorse'
+$bf.Controls.AddRange(@($installBtn, $filePageBtn, $reqBtn, $script:EndorseButton))
 # description and files share a split the user can drag, so a long description is never squeezed into a few lines
 $script:DescSplit = New-Ctl SplitContainer @{ Dock = 'Fill'; Orientation = 'Horizontal'; SplitterWidth = 6 }
 $script:DescSplit.Panel1.Controls.Add($script:ModSummary)
-$ft = New-Table 1 @('28', '*', '96')
+$ft = New-Table 1 @('auto', '*', '96')
 $ft.Padding = New-Object Windows.Forms.Padding(0)
 $ft.Controls.Add($fh, 0, 0); $ft.Controls.Add($script:FileList, 0, 1); $ft.Controls.Add($script:FileDesc, 0, 2)
 $script:DescSplit.Panel2.Controls.Add($ft)
@@ -1737,7 +2038,6 @@ $bt.Controls.Add($sf, 0, 0); $bt.Controls.Add($split, 0, 1)
 $browseTab.Controls.Add($bt)
 
 # --- Installed tab
-$it = New-Table 1 @('auto', '*', '24', '180')
 $ib = New-Flow
 $ib.WrapContents = $true; $ib.AutoSize = $true; $ib.AutoSizeMode = 'GrowAndShrink'; $ib.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 4)
 $fromFileBtn = New-Button 'Install from file...'
@@ -1755,11 +2055,56 @@ $script:OpenMenu = New-Object Windows.Forms.ContextMenuStrip
 foreach ($t in @('Game folder', 'Mods folder', 'BepInEx plugins folder', 'Loader log')) { [void]$script:OpenMenu.Items.Add($t) }
 $ib.Controls.AddRange(@($fromFileBtn, $refreshDirBtn, $script:UpdateButton, $script:ToggleButton, $script:UninstallButton, $checkUpdBtn, $conflictBtn, $instReqBtn, $cfgBtn, $openBtn))
 $script:InstList = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
-Add-Columns $script:InstList @('Mod', 290, 'Version', 75, 'Update', 120, 'Status', 105, 'Loader', 90, 'Files', 45, 'Nexus', 65, 'Installed', 125)
+Add-Columns $script:InstList @('Mod', 220, 'Version', 65, 'Update', 110, 'Status', 80, 'Loader', 85, 'Files', 40, 'Nexus', 60, 'Installed', 115)
+# right side, like the Browse tab: picture, title, link, description; below it the mod's settings (or its files)
+$irt = New-Table 1 @('0', '30', '22', '*')
+$irt.Padding = New-Object Windows.Forms.Padding(4, 0, 0, 0)
+$script:InstPicture = New-Ctl PictureBox @{ Dock = 'Fill'; SizeMode = 'Zoom'; BackColor = [Drawing.Color]::FromArgb(32, 32, 36) }
+$script:InstTitle = New-Ctl Label @{ Dock = 'Fill'; Font = (New-Object Drawing.Font('Segoe UI', 11, [Drawing.FontStyle]::Bold)); AutoEllipsis = $true; Text = 'Select a mod' }
+$script:InstLink = New-Ctl LinkLabel @{ Dock = 'Fill'; Text = '' }
+$script:InstDesc = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical'; BackColor = [Drawing.SystemColors]::Window }
+$script:InstSplit = New-Ctl SplitContainer @{ Dock = 'Fill'; Orientation = 'Horizontal'; SplitterWidth = 6 }
+$script:InstSplit.Panel1.Controls.Add($script:InstDesc)
+# "Settings | Files" switch where the Browse tab has its file list
+$ivt = New-Table 1 @('auto', '*')
+$ivt.Padding = New-Object Windows.Forms.Padding(0)
+$ivh = New-Flow
+$script:InstViewSettings = New-Button 'Settings' 90; $script:InstViewFiles = New-Button 'Files' 90
+$script:InstViewSettings.Tag = 'tab'; $script:InstViewFiles.Tag = 'tab'
+$ivh.Controls.AddRange(@($script:InstViewSettings, $script:InstViewFiles))
+$ivHost = New-Ctl Panel @{ Dock = 'Fill' }
+$script:InstCfg = New-ConfigEditor -WithPicker
+$script:InstCfg.Root.Dock = 'Fill'
 $script:InstFiles = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Both'; WordWrap = $false
-    Font = (New-Object Drawing.Font('Consolas', 9)); BackColor = [Drawing.SystemColors]::Window }
-$it.Controls.Add($ib, 0, 0); $it.Controls.Add($script:InstList, 0, 1); $it.Controls.Add((New-Label 'Files installed by the selected mod (paths relative to the game folder):'), 0, 2); $it.Controls.Add($script:InstFiles, 0, 3)
+    Font = (New-Object Drawing.Font('Consolas', 9)); BackColor = [Drawing.SystemColors]::Window; Visible = $false }
+$ivHost.Controls.Add($script:InstCfg.Root); $ivHost.Controls.Add($script:InstFiles)
+$ivt.Controls.Add($ivh, 0, 0); $ivt.Controls.Add($ivHost, 0, 1)
+$script:InstSplit.Panel2.Controls.Add($ivt)
+$i = 0; foreach ($c in @($script:InstPicture, $script:InstTitle, $script:InstLink, $script:InstSplit)) { $irt.Controls.Add($c, 0, $i); $i++ }
+$script:InstMainSplit = New-Ctl SplitContainer @{ Dock = 'Fill'; SplitterWidth = 6 }
+$script:InstMainSplit.Panel1.Controls.Add($script:InstList)
+$script:InstMainSplit.Panel2.Controls.Add($irt)
+$it = New-Table 1 @('auto', '*')
+$it.Controls.Add($ib, 0, 0); $it.Controls.Add($script:InstMainSplit, 0, 1)
 $installedPage.Controls.Add($it)
+$script:BrowseRight = $rt; $script:InstRight = $irt
+
+# Small screens: the picture shrinks with the window height, and the account name (also in Settings) makes room in a narrow window.
+function Update-CompactLayout {
+    $f = $script:Form
+    if (-not $f -or $f.WindowState -eq 'Minimized') { return }
+    $script:AccountLabel.Visible = ($f.ClientSize.Width -ge 1000)
+    $ph = [int][Math]::Max(70, [Math]::Min(190, ($f.ClientSize.Height - 330) * 0.45))
+    if ($script:BrowseRight.RowStyles[0].Height -ne $ph) { $script:BrowseRight.RowStyles[0].Height = $ph }
+    $ih = if ($script:InstPicture.Image) { [Math]::Min(130, $ph) } else { 0 }   # no empty black box when a mod has no picture
+    if ($script:InstRight.RowStyles[0].Height -ne $ih) { $script:InstRight.RowStyles[0].Height = $ih }
+    # a short window: the description gives way to the settings (it can still be dragged bigger)
+    if ($script:InstSplitSet -and $script:InstSplit.Height -gt 0 -and $f.ClientSize.Height -lt 650) {
+        $want = [Math]::Max(50, [int]($script:InstSplit.Height * 0.18))
+        if ($script:InstSplit.SplitterDistance -gt $want) { try { $script:InstSplit.SplitterDistance = $want } catch { } }
+    }
+}
+$script:Form.Add_Resize({ Update-CompactLayout })
 
 # dock order: the last control added is laid out first (status bottom, top bar, tab strip, then pages fill the rest)
 $script:Form.Controls.Add($pageHost)
@@ -1805,6 +2150,31 @@ $script:SelectTimer.Add_Tick({ $script:SelectTimer.Stop(); Show-ModDetails })
 $script:ModList.Add_SelectedIndexChanged({ if ($script:ModList.SelectedItems.Count) { $script:SelectTimer.Stop(); $script:SelectTimer.Start() } })
 $script:ModList.Add_DoubleClick({ $m = Get-SelectedMod; if ($m) { Start-Process (Get-NexusModPageUrl $m.ModId) } })
 $script:ModLink.Add_LinkClicked({ if ($script:ModLink.Tag) { Start-Process $script:ModLink.Tag } })
+$script:EndorseButton.Add_Click({ $m = $script:CurrentMod; if ($m) { Invoke-Endorse $m.ModId $m.Version $m.Name } })
+# right-click menu on the Installed list
+$script:InstMenu = New-Object Windows.Forms.ContextMenuStrip
+foreach ($t in @('Endorse on Nexus', 'Open mod page on Nexus', 'Mod settings...')) { [void]$script:InstMenu.Items.Add($t) }
+$script:InstList.ContextMenuStrip = $script:InstMenu
+$script:InstMenu.Add_Opening({
+    param($s, $e)
+    $sel = Get-SelectedInstalled
+    if (-not $sel) { $e.Cancel = $true; return }
+    $onNexus = [bool][int]$sel.ModId
+    $script:InstMenu.Items[0].Text = Get-EndorseText ([int]$sel.ModId)
+    $script:InstMenu.Items[0].Enabled = $onNexus
+    $script:InstMenu.Items[1].Enabled = $onNexus
+})
+$script:InstMenu.Add_ItemClicked({
+    param($s, $e)
+    $sel = Get-SelectedInstalled; if (-not $sel) { return }
+    $idx = $script:InstMenu.Items.IndexOf($e.ClickedItem)
+    $script:InstMenu.Close()
+    switch ($idx) {
+        0 { Invoke-Endorse ([int]$sel.ModId) ([string]$sel.Version) ([string]$sel.Name) }
+        1 { Start-Process (Get-NexusModPageUrl ([int]$sel.ModId)) }
+        2 { Show-ModConfigDialog ([string]$sel.Name) }
+    }
+})
 $script:OldCheck.Add_CheckedChanged({ Update-FileList })
 $script:FileList.Add_SelectedIndexChanged({
     $f = Get-SelectedFile
@@ -1817,7 +2187,22 @@ $filePageBtn.Add_Click({
     if ($m -and $f) { Start-Process (Get-NexusFilePageUrl $m.ModId $f.FileId) } elseif ($m) { Start-Process (Get-NexusModPageUrl $m.ModId) }
 })
 
-$script:InstList.Add_SelectedIndexChanged({ Update-InstalledDetails })
+$script:InstList.Add_SelectedIndexChanged({
+    if ($script:InstSelBusy) { return }
+    $sel = Get-SelectedInstalled
+    if (-not $sel -and $script:InstList.Items.Count) { return }   # between deselecting one row and selecting the next
+    if ($sel -and $script:InstShownId -and $sel.Id -ne $script:InstShownId -and -not (Confirm-ConfigLeave $script:InstCfg)) {
+        # stay on the mod with unsaved settings
+        $script:InstSelBusy = $true
+        foreach ($item in $script:InstList.Items) { $item.Selected = ($item.Tag.Id -eq $script:InstShownId) }
+        $script:InstSelBusy = $false
+        return
+    }
+    Update-InstalledDetails
+})
+$script:InstLink.Add_LinkClicked({ if ($script:InstLink.Tag) { Start-Process $script:InstLink.Tag } })
+$script:InstViewSettings.Add_Click({ Set-InstView 'Settings' })
+$script:InstViewFiles.Add_Click({ Set-InstView 'Files' })
 $fromFileBtn.Add_Click({ Invoke-InstallFromFile })
 $script:ToggleButton.Add_Click({ Invoke-Toggle })
 $script:UninstallButton.Add_Click({ Invoke-Uninstall })
@@ -1872,6 +2257,7 @@ $script:Form.Add_Load({
     Set-Theme $theme
 })
 $script:Form.Add_Shown({
+    Update-CompactLayout
     Initialize-GameFolder
     Update-GameLabel
     Update-AccountLabel
@@ -1887,6 +2273,7 @@ $script:Form.Add_Shown({
     }
     Import-ModList
     if (-not $script:TestMode) { try { Invoke-AppUpdateCheck } catch { } }
+    try { Invoke-AssetCheck } catch { }
     if ($script:InitialNxm) { Invoke-NxmLink $script:InitialNxm }
     $script:QueueTimer.Start()
     if ($script:TestMode) { Invoke-SelfTest }
@@ -1938,13 +2325,47 @@ function Invoke-SelfTestSteps {
         Select-Tab 'Installed'
         if ($script:InstList.Items.Count) { $script:InstList.Items[0].Selected = $true }
         Save-Shot $script:Form "installed-$theme"
+        # a fake available update: the Update column, highlight and the longer tab title (one line)
+        $first = $script:InstList.Items[0].Tag
+        $script:ModUpdates[[string]$first.Id] = @{ State = 'Update'; File = [pscustomobject]@{ Version = '2.1'; Name = 'Cool Mod v2.1' }; NexusVersion = '2.1'; Note = 'New file: Cool Mod v2.1 (test)' }
+        Update-InstalledList
+        Write-TestLog "tab title: '$($script:TabButtons['Installed'].Text)' width $($script:TabButtons['Installed'].Parent.Width)"
+        Save-Shot $script:Form "installed-update-$theme"
+        $script:ModUpdates.Remove([string]$first.Id); Update-InstalledList
         Show-SettingsDialog
         Show-ConflictsDialog
         Write-TestLog "conflicts: $(@(Get-PmpConflicts $script:Config.GamePath | ForEach-Object { $_.Kind }) -join ', ')"
         Show-RequirementsDialog @([pscustomobject]@{ ModId = 100; Name = 'Bomb Squad' }) 'Requirements of Bomb Squad'
         Invoke-RefreshInstallFolder
         Show-ModConfigDialog
+        # Installed tab: picture, description and the selected mod's own settings, then its files
+        Select-Tab 'Installed'
+        foreach ($item in $script:InstList.Items) {
+            $pg = Get-ConfigPagesForMod $item.Tag
+            Write-TestLog "settings pages for '$($item.Tag.Name)': $($pg.Count) $(@($pg.ToArray() | ForEach-Object { $_.Title.Trim() }) -join '; ')"
+        }
+        foreach ($item in $script:InstList.Items) { $item.Selected = ($item.Tag.Name -eq 'Cool Mod') }
+        [Windows.Forms.Application]::DoEvents()
+        Set-InstView 'Settings'
+        Write-TestLog "installed details: title '$($script:InstTitle.Text)', page '$($script:InstCfg.PathLabel.Text)', $($script:InstCfg.Controls.Count) setting(s), picker shows $($script:InstCfg.Combo.Items.Count)"
+        Save-Shot $script:Form "installed-settings-$theme"
+        Set-InstView 'Files'
+        Save-Shot $script:Form "installed-files-$theme"
+        Set-InstView 'Settings'
     }
+    # a small screen (1280x720 at 125% is about this): the main window and dialogs must fit and wrap
+    $script:DarkCheck.Checked = $false
+    $script:TestScreen = New-Object Drawing.Rectangle(0, 0, 820, 560)
+    $script:ShotSuffix = '-small'
+    $script:Form.Size = New-Object Drawing.Size(800, 540)
+    [Windows.Forms.Application]::DoEvents()
+    Write-TestLog "small window: $($script:Form.Width)x$($script:Form.Height), browse buttons wrap to $($bf.Height)px, installed buttons $($ib.Height)px, account label visible: $($script:AccountLabel.Visible)"
+    Select-Tab 'Browse'; Save-Shot $script:Form 'small-browse-Light'
+    Select-Tab 'Installed'; Save-Shot $script:Form 'small-installed-Light'
+    Show-SettingsDialog
+    Show-ModConfigDialog
+    Show-ConflictsDialog
+    $script:TestScreen = $null; $script:ShotSuffix = ''
     Write-TestLog "update check: $(@($script:ModUpdates.Keys | ForEach-Object { $u = $script:ModUpdates[$_]; "$($u.State) $($u.Note)" }) -join '; ')"
     Write-TestLog "installed list: $(@($script:InstList.Items | ForEach-Object { "$($_.Text) [$($_.SubItems[2].Text)]" }) -join '; ')"
     $rows = Get-RequirementRows @([pscustomobject]@{ ModId = 100; Name = 'Bomb Squad' })
