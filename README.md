@@ -1,4 +1,4 @@
-# Precinct Mod Picker
+# The Precinct Mod Picker
 
 *This started as a personal project: a quick tool to browse and install mods for my own copy of
 The Precinct. It grew enough features that it seemed worth sharing.*
