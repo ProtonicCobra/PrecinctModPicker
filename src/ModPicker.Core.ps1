@@ -1137,9 +1137,27 @@ function Get-PmpInstallPlan([string]$ContentRoot, [string]$Loader = 'MelonLoader
         }
         [void]$plan.Add([pscustomobject]@{
             Name = $it.Name; Path = $it.FullName; IsDir = [bool]$it.PSIsContainer; Detail = $detail; Destination = $dest
+            Loader = (Get-PmpPlanItemLoader $it)
         })
     }
+    # a download with a build for each loader: only the one for your loader is installed
+    $kinds = @($plan | ForEach-Object { $_.Loader } | Where-Object { $_ } | Sort-Object -Unique)
+    if ($kinds.Count -gt 1 -and $kinds -contains $Loader) {
+        foreach ($p in $plan) {
+            if ($p.Loader -and $p.Loader -ne $Loader -and $p.Destination -ne 'Skip') { $p.Destination = 'Skip'; $p.Detail += " ($($p.Loader) build: you use $Loader)" }
+        }
+    }
     return , $plan
+}
+
+# The loader a top-level folder of a download belongs to, from its name ("BepInEx", "Mods", "Free Roam (MelonLoader)").
+function Get-PmpPlanItemLoader($Item) {
+    if (-not $Item.PSIsContainer) { return '' }
+    if ($Item.Name -match '^(?i)(Mods|Plugins|UserLibs|UserData|MelonLoader)$') { return 'MelonLoader' }
+    if ($Item.Name -ieq 'BepInEx') { return 'BepInEx' }
+    $k = Get-PmpLoaderKind $Item.Name
+    if ($k) { return $k }
+    return ''
 }
 
 function Get-PmpDestinationBase([string]$GamePath, [string]$Destination) {
@@ -1276,6 +1294,11 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
         Id = $id; Name = $Info.Name; Version = $Info.Version; ModId = $Info.ModId; FileId = $Info.FileId
         FileName = $Info.FileName; InstalledAt = (Get-Date).ToString('yyyy-MM-dd HH:mm'); Enabled = $true
         Files = @($files); Backups = @($backups); Dirs = @($dirs); Prefer = @()
+    }
+    # an update keeps the date the mod was first installed and records when it was updated
+    if ($Info.FirstInstalledAt) {
+        $entry.InstalledAt = [string]$Info.FirstInstalledAt
+        $entry | Add-Member -NotePropertyName UpdatedAt -NotePropertyValue ((Get-Date).ToString('yyyy-MM-dd HH:mm'))
     }
     if ($assets.Count) { $entry | Add-Member -NotePropertyName Assets -NotePropertyValue @($assets) }
     try { $rd = @(Save-PmpReadmes $id $Plan); if ($rd.Count) { $entry | Add-Member -NotePropertyName Readmes -NotePropertyValue $rd } } catch { }   # never fails an install
@@ -1736,6 +1759,12 @@ function Compare-PmpVersion([string]$A, [string]$B) {
     return 0
 }
 
+# When the installed files last changed: the last update, else the install. Update checks compare against this.
+function Get-PmpEntryUpdatedAt($Entry) {
+    if ($Entry.PSObject.Properties['UpdatedAt'] -and $Entry.UpdatedAt) { return [string]$Entry.UpdatedAt }
+    return [string]$Entry.InstalledAt
+}
+
 function ConvertFrom-PmpInstalledAt([string]$Text) {
     $d = [DateTime]::MinValue
     if ([DateTime]::TryParseExact($Text, 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$d)) { return $d }
@@ -1755,7 +1784,7 @@ function Get-PmpUpdateHint($Entry, $Mod) {
     $r = @{ State = 'Unknown'; NexusVersion = ''; NexusUpdated = $null }
     if (-not $Mod -or -not $Entry -or -not [int]$Entry.ModId) { return $r }
     $r.NexusVersion = [string]$Mod.Version; $r.NexusUpdated = $Mod.Updated
-    $installed = ConvertFrom-PmpInstalledAt ([string]$Entry.InstalledAt)
+    $installed = ConvertFrom-PmpInstalledAt (Get-PmpEntryUpdatedAt $Entry)
     if ($Mod.Version -and $Entry.Version -and (Compare-PmpVersion $Mod.Version $Entry.Version) -gt 0) { $r.State = 'Newer'; return $r }
     # an hour of slack: the install itself often happens right after the upload
     if ($installed -and $Mod.Updated -and ([DateTime]$Mod.Updated) -gt $installed.AddHours(1)) { $r.State = 'Changed'; return $r }
@@ -1764,11 +1793,18 @@ function Get-PmpUpdateHint($Entry, $Mod) {
 }
 
 # Step 2: the newer file that replaces the installed one, or $null. Files = Get-NexusModFiles output.
+# A mod installed for one loader only ever updates to a file for that loader: a file for the other loader is never
+# picked, and one that names your loader beats one that names none.
 function Find-PmpUpdateFile($Entry, $Files) {
     $files = @($Files | Where-Object { $_ })
+    $want = Get-PmpEntryUpdateLoader $Entry
+    if ($want) {
+        $other = if ($want -eq 'BepInEx') { 'MelonLoader' } else { 'BepInEx' }
+        $files = @($files | Where-Object { $_.FileId -eq [int]$Entry.FileId -or (Get-PmpFileLoader $_) -ne $other })
+    }
     if (-not $files.Count) { return $null }
     $mine = $files | Where-Object { $_.FileId -eq [int]$Entry.FileId } | Select-Object -First 1
-    $installed = ConvertFrom-PmpInstalledAt ([string]$Entry.InstalledAt)
+    $installed = ConvertFrom-PmpInstalledAt (Get-PmpEntryUpdatedAt $Entry)
     $since = if ($mine -and $mine.Date) { [DateTime]$mine.Date } elseif ($installed) { $installed.AddHours(1) } else { [DateTime]::MinValue }
     $cat = if ($mine -and -not $mine.IsOld) { $mine.Category } else { 'MAIN' }
     $stem = Get-PmpFileStem $(if ($mine) { $mine.Name } else { $Entry.FileName })
@@ -1780,6 +1816,7 @@ function Find-PmpUpdateFile($Entry, $Files) {
     }
     # best match: same file name without versions, then same category, then the newest
     $pick = $newer | Sort-Object @{ Expression = { if ($stem -and (Get-PmpFileStem $_.Name) -eq $stem) { 0 } else { 1 } } },
+        @{ Expression = { if ($want -and (Get-PmpFileLoader $_) -eq $want) { 0 } else { 1 } } },
         @{ Expression = { if ($_.Category -eq $cat) { 0 } else { 1 } } }, @{ Expression = { [DateTime]$_.Date }; Descending = $true } | Select-Object -First 1
     # an optional/misc upload with a different name is not an update of a main file
     if ($stem -and (Get-PmpFileStem $pick.Name) -ne $stem -and $pick.Category -ne $cat) { return $null }
@@ -1806,7 +1843,10 @@ function Get-PmpModUpdates($Manifest, $Mods, [string]$ApiKey, [int]$MaxFileCheck
                 try {
                     $f = Find-PmpUpdateFile $e (Get-NexusModFiles ([int]$e.ModId) $ApiKey)
                     if ($f) { $res.State = 'Update'; $res.File = $f; $res.Note = "New file: $($f.Name) v$($f.Version) ($(([DateTime]$f.Date).ToString('yyyy-MM-dd')))" }
-                    elseif ($hint.State -eq 'Newer') { $res.State = 'Update'; $res.Note = "Nexus lists v$($hint.NexusVersion); pick the file on the mod page" }
+                    elseif ($hint.State -eq 'Newer') {
+                        $lw = Get-PmpEntryUpdateLoader $e
+                        $res.State = 'Update'; $res.Note = "Nexus lists v$($hint.NexusVersion); pick the $(if ($lw) { "$lw " })file on the mod page"
+                    }
                 } catch {
                     if ($_.Exception.Data['RateLimited']) { $res.State = 'NotChecked'; $res.Note = 'Paused (Nexus rate limit)'; $checks = $MaxFileChecks }
                     elseif ($hint.State -eq 'Newer') { $res.State = 'Update'; $res.Note = "Nexus lists v$($hint.NexusVersion)" }
@@ -2322,8 +2362,34 @@ function Get-PmpLoaderInfo([string]$GamePath) {
 
 function Get-PmpLoaderKind([string]$Text) {
     if ($Text -match '(?i)melon') { return 'MelonLoader' }
-    if ($Text -match '(?i)bepinex') { return 'BepInEx' }
+    if ($Text -match '(?i)bepinex|\bbie\b') { return 'BepInEx' }
     return $null
+}
+
+# Which loader a Nexus file is for: 'MelonLoader', 'BepInEx', 'Both' or '' (not said). The file's name counts first;
+# the description only when it names exactly one loader ("needs BepInEx; the MelonLoader build is separate" says nothing).
+function Get-PmpFileLoader($File) {
+    if (-not $File) { return '' }
+    $said = {
+        param([string]$t)
+        $m = $t -match '(?i)melon'; $b = $t -match '(?i)bepinex|\bbie\b'
+        if ($m -and $b) { 'Both' } elseif ($m) { 'MelonLoader' } elseif ($b) { 'BepInEx' } else { '' }
+    }
+    $n = & $said "$($File.Name) $($File.FileName)"
+    if ($n) { return $n }
+    $d = & $said ([string]$File.Description)
+    if ($d -eq 'MelonLoader' -or $d -eq 'BepInEx') { return $d }
+    return ''
+}
+
+# The loader an installed mod was installed for: from its files, else from the name of the file it came from.
+function Get-PmpEntryUpdateLoader($Entry) {
+    $l = Get-PmpEntryLoader $Entry
+    if ($l -eq 'MelonLoader' -or $l -eq 'BepInEx') { return $l }
+    if ($l -eq 'Both') { return '' }
+    $k = Get-PmpLoaderKind "$($Entry.FileName)"
+    if ($k) { return $k }
+    return ''
 }
 
 # ---------------------------------------------------------------- conflicts

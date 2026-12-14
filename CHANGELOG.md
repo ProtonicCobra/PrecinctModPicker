@@ -2,7 +2,14 @@
 
 All notable changes to **The Precinct Mod Picker** are documented in this file.
 
-## [1.3.1] - Unreleased
+## [1.3.2] - Unreleased
+
+- **Updates keep your loader**: A mod installed for BepInEx only ever updates to the BepInEx file, and a MelonLoader mod to the MelonLoader file, even when the author renames files, moves the old one to Old versions, or the mod was added with *Refresh install folder*. If Nexus only has a newer file for the other loader, the app says so instead of guessing. The update installs with the same loader (the preview title says which), and a download that holds both builds only installs yours.
+- **Date updated column** on the Installed tab: when each mod was last installed or updated. Updating keeps the first-install date (the *Installed* column) and records the update date. The *Update* column shows the new file's upload date (`v1.2 available (2026-12-14)`).
+- **Requirements checked automatically**: Clicking *Install* on the Browse tab first checks whether you have everything the mod needs. If something is missing, the requirements page opens with *Find on Nexus tab* and *Open page* to get it; you can still install anyway. After any install (including links from the Nexus site), missing requirements open the same page straight away instead of asking first.
+- README: GitHub badges for the latest release, downloads, build, licence and last commit.
+
+## [1.3.1] - 2026-12-14
 
 - **Readme view**: The Installed tab now has *Settings | Files | Readme*. Mod authors explain their settings, keys and folders in the readme, so you can read what a setting does right next to it. Works for MelonLoader and BepInEx mods alike. The app keeps its own copy of each mod's readmes when you install it, including loose `README.txt` files that aren't copied into the game (every mod has one, and they would overwrite each other). For mods installed earlier, the readmes they put in the game folder are shown. A mod with several readmes gets a picker.
 - **BepInEx mod settings are easier to find**: BepInEx names a plugin's settings file after the plugin's ID (`BepInEx\config\<id>.cfg`), which often has nothing in common with the mod's name. The app now reads the ID from the mod's DLL, so the Installed tab always shows the right settings for a BepInEx mod, and *Files* lists each plugin with its settings file.

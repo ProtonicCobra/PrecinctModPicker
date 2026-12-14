@@ -296,6 +296,26 @@ $uf = @((New-PmpFile 10 'Cool Mod MelonLoader v1.0' '1.0' 'OLD_VERSION' '' 1 ([D
 Check "new file matched to the installed one (MelonLoader build)" ((Find-PmpUpdateFile $ue $uf).FileId -eq 11)
 $ue2 = [pscustomobject]@{ Id = 'u2'; ModId = 6; FileId = 20; Version = '1.0'; InstalledAt = '2026-12-05 10:00'; FileName = 'x.zip' }
 Check "an unrelated misc upload is not an update" (-not (Find-PmpUpdateFile $ue2 @((New-PmpFile 20 'Thing v1.0' '1.0' 'MAIN' '' 1 ([DateTime]'2026-12-01') $null), (New-PmpFile 21 'Thing readme' '1.0' 'MISCELLANEOUS' '' 1 ([DateTime]'2026-12-06') $null))))
+# --- 1.3.2: an update keeps the loader the mod was installed for
+$bxE = [pscustomobject]@{ Id = 'b1'; ModId = 7; FileId = 30; Version = '1.0'; InstalledAt = '2026-11-01 10:00'; FileName = 'Free Roam.zip'; Files = @('BepInEx\plugins\FreeRoam\FreeRoam.dll') }
+$frF = @((New-PmpFile 30 'Free Roam' '1.0' 'OLD_VERSION' '' 1 ([DateTime]'2026-10-30') $null),
+    (New-PmpFile 31 'Free Roam - MelonLoader' '1.1' 'MAIN' '' 1 ([DateTime]'2026-12-02') $null),
+    (New-PmpFile 32 'Free Roam - BepInEx' '1.1' 'MAIN' '' 1 ([DateTime]'2026-12-01') $null))
+Check "BepInEx install updates to the BepInEx file (renamed, older upload)" ((Find-PmpUpdateFile $bxE $frF).FileId -eq 32)
+$mlE = [pscustomobject]@{ Id = 'm1'; ModId = 7; FileId = 0; Version = '1.0'; InstalledAt = '2026-11-01 10:00'; FileName = 'found in Mods (installed by hand)'; Files = @('Mods\FreeRoam.dll') }
+Check "mod added by hand (no file name) gets the MelonLoader file" ((Find-PmpUpdateFile $mlE $frF).FileId -eq 31)
+Check "only the other loader's file is new: no automatic update" (-not (Find-PmpUpdateFile $bxE @($frF[0], $frF[1])))
+Check "file loader read from name, else a description naming one loader" ((Get-PmpFileLoader $frF[2]) -eq 'BepInEx' -and (Get-PmpFileLoader (New-PmpFile 1 'Main file' '1' 'MAIN' 'Requires MelonLoader 0.7' 1 $null $null)) -eq 'MelonLoader' -and
+    (Get-PmpFileLoader (New-PmpFile 1 'Main file' '1' 'MAIN' 'Use the BepInEx build, or MelonLoader build below' 1 $null $null)) -eq '')
+$stB = New-PmpStagingDir
+New-Item -ItemType Directory -Force "$stB\Free Roam (BepInEx)\plugins", "$stB\Free Roam (MelonLoader)\Mods" | Out-Null
+Set-Content "$stB\Free Roam (BepInEx)\plugins\a.dll" 'x'; Set-Content "$stB\Free Roam (MelonLoader)\Mods\a.dll" 'x'
+$pB = Get-PmpInstallPlan $stB 'BepInEx'
+Check "download with both builds: the other loader's build is skipped" ((($pB | Where-Object Name -like '*MelonLoader*').Destination -eq 'Skip') -and (($pB | Where-Object Name -like '*BepInEx*').Destination -ne 'Skip'))
+$stC = New-PmpStagingDir; New-Item -ItemType Directory -Force "$stC\BepInEx\plugins" | Out-Null; Set-Content "$stC\BepInEx\plugins\a.dll" 'x'
+Check "a single-loader download is never skipped, whatever loader is guessed" (((Get-PmpInstallPlan $stC 'MelonLoader') | Where-Object Name -eq 'BepInEx').Destination -ne 'Skip')
+Check "update date: last update, else install" ((Get-PmpEntryUpdatedAt ([pscustomobject]@{ InstalledAt = '2026-01-01 10:00'; UpdatedAt = '2026-12-01 10:00' })) -eq '2026-12-01 10:00' -and (Get-PmpEntryUpdatedAt $bxE) -eq '2026-11-01 10:00')
+Check "after an update, the hint compares with the update date" ((Get-PmpUpdateHint ([pscustomobject]@{ ModId = 7; Version = '1.1'; InstalledAt = '2026-01-01 10:00'; UpdatedAt = '2026-12-05 10:00' }) ([pscustomobject]@{ ModId = 7; Version = '1.1'; Updated = [DateTime]'2026-12-02' })).State -eq 'Current')
 Check "program update check is on (releases are public)" ($script:PmpAppUpdateEnabled)
 $script:PmpAppUpdateEnabled = $false
 Check "program update check can be switched off" ((Get-PmpAppUpdate).Message -like '*not available yet*')
@@ -429,6 +449,9 @@ $camCfg = (Get-PmpConfigFiles $g4).ToArray() | Where-Object { $_.Path -like '*pr
 $camKeys = Get-PmpModNameKeys $cam @()
 Check "settings file matched by plugin id, not by name" (-not (Test-PmpConfigForMod $camCfg $null $cam $camKeys) -and (Test-PmpConfigForMod $camCfg $null $cam $camKeys @($ep[0].Guid)))
 [void](Uninstall-PmpMod $g4 $cam.Id)
+$cam2 = Install-PmpMod $g4 $planP2 @{ Name = 'Camera'; Version = '1.6'; ModId = 0; FileId = 0; FileName = 'cam.zip'; FirstInstalledAt = '2026-01-02 03:04' }
+Check "an update keeps the first-install date and records the update date" ($cam2.InstalledAt -eq '2026-01-02 03:04' -and $cam2.UpdatedAt -eq (Get-Date).ToString('yyyy-MM-dd HH:mm') -and ((Get-PmpManifest) | Where-Object Id -eq $cam2.Id).UpdatedAt)
+[void](Uninstall-PmpMod $g4 $cam2.Id)
 Save-PmpManifest $savedMan
 
 # --- shared asset files (draft): one store for originals and mod copies, game updates noticed

@@ -593,6 +593,22 @@ function Update-FileList {
 function Start-NexusInstall {
     $m = $script:CurrentMod; $f = Get-SelectedFile
     if (-not $m -or -not $f) { [void](Show-Msg 'Select a mod and one of its files first.'); return }
+    # requirements first: when something the mod needs is missing, show what and where to get it
+    $miss = @(Get-MissingRequirements ([int]$m.ModId) $m.Name)
+    if ($miss.Count -and -not $script:TestMode) {
+        Show-RequirementsDialog @([pscustomobject]@{ ModId = [int]$m.ModId; Name = $m.Name }) "Requirements of $($m.Name)" `
+            "$($m.Name) needs $($miss.Count) thing(s) you don't have yet (in red below). Install them first: Find on Nexus tab for Nexus mods, Open page for the rest."
+        if (-not $script:CurrentMod -or [int]$script:CurrentMod.ModId -ne [int]$m.ModId) {
+            Set-Status "Install the requirement, then come back to $($m.Name)."; return   # went to a requirement on the Browse tab
+        }
+        $left = @(Get-MissingRequirements ([int]$m.ModId) $m.Name)
+        if ($left.Count) {
+            $list = @($left | ForEach-Object { "  - $($_.Req.Name): $($_.StateText)" }) -join "`n"
+            if ((Show-Msg "Still missing for $($m.Name):`n`n$list`n`nInstall $($m.Name) anyway? It may not work until these are installed." 'Question' 'YesNo') -ne 'Yes') {
+                Set-Status "Install cancelled: $($m.Name) needs its requirements first."; return
+            }
+        }
+    }
     Start-NexusFileInstall $m.ModId $f @{ Name = $m.Name; Version = $f.Version; ModId = $m.ModId; FileId = $f.FileId; FileTitle = $f.Name }
 }
 
@@ -683,7 +699,8 @@ function Get-OverlapText($Item) {
 }
 
 function Show-PreviewDialog($Plan, [hashtable]$Info) {
-    $dlg = New-Ctl Form @{ Text = 'Install preview'; Size = (New-Object Drawing.Size(1040, 500)); StartPosition = 'CenterParent'
+    $title = if ($Info.Replaces) { "Updating $($Info.Name)$(if ($Info.Loader) { " ($($Info.Loader) build)" })" } else { 'Install preview' }
+    $dlg = New-Ctl Form @{ Text = $title; Size = (New-Object Drawing.Size(1040, 500)); StartPosition = 'CenterParent'
         MinimizeBox = $false; Font = $script:Form.Font; MinimumSize = (New-Object Drawing.Size(600, 320)) }
     Enable-WrapLabels $dlg
     $t = New-Table 2 @('34', 'auto', '*', 'auto')
@@ -691,6 +708,7 @@ function Show-PreviewDialog($Plan, [hashtable]$Info) {
     [void]$t.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 100)))
     $nameBox = New-Ctl TextBox @{ Dock = 'Fill'; Text = $Info.Name }
     $loaderNote = if ($script:PreviewLoader -eq 'BepInEx') { 'DLLs default to BepInEx\plugins (BepInEx build).' } else { 'DLLs default to Mods (MelonLoader build).' }
+    if ($Info.Replaces -and $Info.Loader) { $loaderNote += " The installed version is the $($Info.Loader) build, so the update is too." }
     $help = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(1000, 0)); Margin = (New-Object Windows.Forms.Padding(3, 3, 3, 6))
         Text = ("Choose where each item goes. <game> = $($script:Config.GamePath)   $loaderNote`n" +
             "Folders named Mods / UserData / UserLibs / Plugins / BepInEx are merged into the game folder. Files that would be overwritten are backed up and restored on uninstall; " +
@@ -751,7 +769,9 @@ function Show-InstallPreview([string]$Archive, [hashtable]$Info) {
     try {
         Set-Status "Extracting $([IO.Path]::GetFileName($Archive))..."
         Expand-PmpArchive $Archive $stage
-        $script:PreviewLoader = Get-PmpPreferredLoader $script:Config.GamePath "$($Info.FileTitle) $([IO.Path]::GetFileName($Archive))"
+        # an update keeps the loader the installed version was for; otherwise the file's name or your loaders decide
+        $script:PreviewLoader = if ($Info.Loader -eq 'MelonLoader' -or $Info.Loader -eq 'BepInEx') { $Info.Loader }
+                                else { Get-PmpPreferredLoader $script:Config.GamePath "$($Info.FileTitle) $([IO.Path]::GetFileName($Archive))" }
         $plan = Get-PmpInstallPlan (Get-PmpContentRoot $stage) $script:PreviewLoader $script:Config.GamePath
         if ($plan.Count -eq 0) { throw 'The archive is empty.' }
         Set-Status 'Choose where each item goes.'
@@ -845,7 +865,11 @@ function Get-UpdateText($Entry, $U) {
     if (-not [int]$Entry.ModId) { return '' }
     if (-not $U) { return '' }
     switch ($U.State) {
-        'Update'     { if ($U.File -and $U.File.Version) { return "v$($U.File.Version) available" } elseif ($U.NexusVersion) { return "v$($U.NexusVersion) available" } else { return 'available' } }
+        'Update'     {
+            # the new file's upload date, so you can see how new the update is
+            $when = if ($U.File -and $U.File.Date) { " ($(([DateTime]$U.File.Date).ToString('yyyy-MM-dd')))" } else { '' }
+            if ($U.File -and $U.File.Version) { return "v$($U.File.Version) available$when" } elseif ($U.NexusVersion) { return "v$($U.NexusVersion) available$when" } else { return "available$when" }
+        }
         'Current'    { return 'up to date' }
         'NotChecked' { return '?' }
         default      { return '-' }
@@ -890,7 +914,8 @@ function Invoke-ModUpdate {
     $m = $script:AllMods | Where-Object { $_.ModId -eq [int]$e.ModId } | Select-Object -First 1
     $name = [string]$e.Name
     Start-NexusFileInstall ([int]$e.ModId) $u.File @{ Name = $name; Version = $u.File.Version; ModId = [int]$e.ModId; FileId = $u.File.FileId; FileTitle = $u.File.Name
-        Replaces = @([string]$e.Id); KeepDisabled = (-not $e.Enabled); ModName = $(if ($m) { $m.Name } else { $name }) }
+        Replaces = @([string]$e.Id); KeepDisabled = (-not $e.Enabled); ModName = $(if ($m) { $m.Name } else { $name })
+        Loader = (Get-PmpEntryUpdateLoader $e); FirstInstalledAt = [string]$e.InstalledAt }
 }
 
 # Program update: by hand from Settings, or once a day at startup. Off (placeholder) while the releases are not public.
@@ -1286,6 +1311,8 @@ function Update-InstalledList {
         [void]$it.SubItems.Add([string]$e.Version)
         $u = $script:ModUpdates[[string]$e.Id]
         [void]$it.SubItems.Add((Get-UpdateText $e $u))
+        $upd = ConvertFrom-PmpInstalledAt (Get-PmpEntryUpdatedAt $e)
+        [void]$it.SubItems.Add($(if ($upd) { $upd.ToString('yyyy-MM-dd') } else { '-' }))
         $dlls = Get-PmpDllCount $e
         $status = if ($dlls -eq 0) { 'Active (no DLLs)' } elseif ($e.Enabled) { 'Enabled' } else { 'Disabled' }
         [void]$it.SubItems.Add($status)
@@ -1917,11 +1944,19 @@ function Select-BrowseMod([int]$ModId) {
     Set-Status "Pick a file of '$($m.Name)' and click 'Install selected file'."
 }
 
-function Show-RequirementsDialog($Mods, [string]$Title = 'Requirements') {
+# Requirements of one mod that are missing or disabled ('Check yourself' ones are left out). Empty when it can't be read.
+function Get-MissingRequirements([int]$ModId, [string]$Name) {
+    if ($ModId -le 0) { return @() }
+    try { return @((Get-RequirementRows @([pscustomobject]@{ ModId = $ModId; Name = $Name })) | Where-Object { $_.State -eq 'Missing' -or $_.State -eq 'Disabled' }) } catch { return @() }
+}
+
+# Note: shown above the list (why the dialog opened by itself).
+function Show-RequirementsDialog($Mods, [string]$Title = 'Requirements', [string]$Note = '') {
     $dlg = New-Dialog $Title 980 580
     $t = New-Table 1 @('auto', '*', '150', 'auto')
     $help = New-Ctl Label @{ AutoSize = $true; MaximumSize = (New-Object Drawing.Size(920, 0)); Margin = (New-Object Windows.Forms.Padding(3, 3, 3, 6))
-        Text = "What the mod page on Nexus lists under Requirements: other Nexus mods and off-site downloads (such as the mod loader). Nexus mods are checked against what this app installed; loaders against the game folder." }
+        Text = ($(if ($Note) { "$Note`n`n" } else { '' }) + "What the mod page on Nexus lists under Requirements: other Nexus mods and off-site downloads (such as the mod loader). Nexus mods are checked against what this app installed; loaders against the game folder.") }
+    if ($Note) { $help.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold) }
     $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
     Add-Columns $lv @('Requirement', 270, 'Needed by', 190, 'Where', 70, 'Status', 140, "Author's note", 280)
     $detail = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical' }
@@ -1963,12 +1998,15 @@ function Invoke-PostInstallChecks($Entry) {
         if ((Show-Msg "$($Entry.Name) conflicts with other installed mods:`n`n$list`n`nOpen the conflict resolver?" 'Warning' 'YesNo') -eq 'Yes') { Show-ConflictsDialog $Entry.Id }
     }
     if ([int]$Entry.ModId -le 0) { return }
+    # requirements are checked by themselves: anything missing opens the requirements page straight away
     $rows = @()
     try { $rows = @(Get-RequirementRows @([pscustomobject]@{ ModId = [int]$Entry.ModId; Name = $Entry.Name }) | Where-Object { $_.State -ne 'Installed' }) } catch { return }
-    if (-not $rows.Count) { return }
-    $list = @($rows | ForEach-Object { "  - $($_.Req.Name) ($($_.Req.Source)): $($_.StateText)" }) -join "`n"
-    if ((Show-Msg "The Nexus page of $($Entry.Name) lists requirements that are not installed (or cannot be checked):`n`n$list`n`nOpen the requirements list?" 'Information' 'YesNo') -eq 'Yes') {
-        Show-RequirementsDialog @([pscustomobject]@{ ModId = [int]$Entry.ModId; Name = $Entry.Name }) "Requirements of $($Entry.Name)"
+    $miss = @($rows | Where-Object { $_.State -eq 'Missing' -or $_.State -eq 'Disabled' })
+    if ($miss.Count) {
+        Show-RequirementsDialog @([pscustomobject]@{ ModId = [int]$Entry.ModId; Name = $Entry.Name }) "Requirements of $($Entry.Name)" `
+            "$($Entry.Name) is installed, but it needs $($miss.Count) thing(s) you don't have yet (in red below). Install them, or the mod may not load."
+    } elseif ($rows.Count) {
+        Set-Status "$($Entry.Name): requirements checked. $($rows.Count) can't be checked by the app (off-site downloads): see Check requirements."
     }
 }
 
@@ -2122,7 +2160,7 @@ $script:OpenMenu = New-Object Windows.Forms.ContextMenuStrip
 foreach ($t in @('Game folder', 'Mods folder', 'BepInEx plugins folder', 'Loader log')) { [void]$script:OpenMenu.Items.Add($t) }
 $ib.Controls.AddRange(@($fromFileBtn, $refreshDirBtn, $script:UpdateButton, $script:ToggleButton, $script:UninstallButton, $checkUpdBtn, $conflictBtn, $instReqBtn, $cfgBtn, $openBtn))
 $script:InstList = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; MultiSelect = $false; HideSelection = $false; GridLines = $true; Tag = 'grid' }
-Add-Columns $script:InstList @('Mod', 220, 'Version', 65, 'Update', 110, 'Status', 80, 'Loader', 85, 'Files', 40, 'Nexus', 60, 'Installed', 115)
+Add-Columns $script:InstList @('Mod', 220, 'Version', 65, 'Update', 165, 'Date updated', 90, 'Status', 80, 'Loader', 85, 'Files', 40, 'Nexus', 60, 'Installed', 115)
 # right side, like the Browse tab: picture, title, link, description; below it the mod's settings (or its files)
 $irt = New-Table 1 @('0', '30', '22', '*')
 $irt.Padding = New-Object Windows.Forms.Padding(4, 0, 0, 0)

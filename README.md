@@ -1,5 +1,11 @@
 # The Precinct Mod Picker
 
+[![Latest release](https://img.shields.io/github/v/release/ProtonicCobra/PrecinctModPicker?logo=github&label=release)](https://github.com/ProtonicCobra/PrecinctModPicker/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ProtonicCobra/PrecinctModPicker/total?logo=github&label=downloads)](https://github.com/ProtonicCobra/PrecinctModPicker/releases)
+[![Release build](https://img.shields.io/github/actions/workflow/status/ProtonicCobra/PrecinctModPicker/release.yml?logo=github&label=build)](https://github.com/ProtonicCobra/PrecinctModPicker/actions/workflows/release.yml)
+[![License: GPL-3.0](https://img.shields.io/github/license/ProtonicCobra/PrecinctModPicker?logo=github)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/ProtonicCobra/PrecinctModPicker?logo=github)](https://github.com/ProtonicCobra/PrecinctModPicker/commits/main)
+
 *This started as a personal project: a quick tool to browse and install mods for my own copy of The Precinct. It grew enough features that it seemed worth sharing.*
 
 A small Windows mod browser and installer for **The Precinct** (MelonLoader and BepInEx mods from Nexus Mods). One portable `.exe`, nothing to install. Works with **free** Nexus accounts.
@@ -40,7 +46,8 @@ Free accounts can only download through a mod-manager link, so the app registers
   - BepInEx settings are found by the plugin ID inside the mod's DLL, and the app tells you when the game simply hasn't run yet to create them.
   - *Uninstall* restores backups; *Enable/Disable* renames `.dll` to `.dll.disabled` and back.
   - *Install from file...* handles manual downloads, and *Refresh install folder* detects mods copied in by hand.
-  - *Update* installs newer releases; *Check conflicts* and *Check requirements* verify loader compatibility, missing dependencies, and file overlaps.
+  - *Update* installs newer releases, always the build for the loader the mod is installed for (MelonLoader or BepInEx). The *Date updated* column shows when each mod last changed, and the *Update* column shows the new file's date.
+  - Requirements are checked by themselves before and after an install: if something the mod needs is missing, the requirements page opens with links to get it. *Check conflicts* and *Check requirements* verify loader compatibility, missing dependencies, and file overlaps for everything installed.
   - *Mod settings...* edits MelonLoader (`MelonPreferences.cfg`) and BepInEx (`BepInEx\config\*.cfg`) configs with type validation and automatic backups.
   - *Endorse* mods directly from the Browse or Installed tabs.
 - **Shared asset files** (draft, opt-in): one deduplicated backup store (`asset-store\`) for mods that replace the game's Unity asset files, with detection when game updates or Steam verification restore original files.
