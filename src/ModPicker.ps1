@@ -752,7 +752,7 @@ function Show-InstallPreview([string]$Archive, [hashtable]$Info) {
         Set-Status "Extracting $([IO.Path]::GetFileName($Archive))..."
         Expand-PmpArchive $Archive $stage
         $script:PreviewLoader = Get-PmpPreferredLoader $script:Config.GamePath "$($Info.FileTitle) $([IO.Path]::GetFileName($Archive))"
-        $plan = Get-PmpInstallPlan (Get-PmpContentRoot $stage) $script:PreviewLoader
+        $plan = Get-PmpInstallPlan (Get-PmpContentRoot $stage) $script:PreviewLoader $script:Config.GamePath
         if ($plan.Count -eq 0) { throw 'The archive is empty.' }
         Set-Status 'Choose where each item goes.'
         $name = Show-PreviewDialog $plan $Info
@@ -1002,9 +1002,32 @@ function Get-ConfigPages {
 # The pages that belong to one installed mod.
 function Get-ConfigPagesForMod($Entry) {
     $keys = Get-PmpModNameKeys $Entry $script:AllMods
+    $guids = @(Get-PmpEntryPlugins $script:Config.GamePath $Entry | ForEach-Object { $_.Guid })
     $out = New-Object System.Collections.ArrayList
-    foreach ($p in (Get-ConfigPages)) { if (Test-PmpConfigForMod $p.File $p.Section $Entry $keys) { [void]$out.Add($p) } }
+    foreach ($p in (Get-ConfigPages)) { if (Test-PmpConfigForMod $p.File $p.Section $Entry $keys $guids) { [void]$out.Add($p) } }
     return , $out
+}
+
+# Why an installed mod has no settings to show, and which file it will get.
+function Get-NoSettingsText($Entry) {
+    $g = $script:Config.GamePath
+    $plugins = @(Get-PmpEntryPlugins $g $Entry)
+    $loader = Get-PmpEntryLoader $Entry
+    if ($plugins.Count) {
+        $files = ($plugins | ForEach-Object { "BepInEx\config\$($_.Guid).cfg" }) -join ', '
+        switch (Get-PmpLoaderRunState $g 'BepInEx') {
+            'NotInstalled' { return "This is a BepInEx mod, but BepInEx is not installed in the game folder, so it can't run or create its settings. Install BepInEx (links in Settings > Mod loaders). Its settings file will be $files." }
+            'NotRunYet' { return ("BepInEx is installed but hasn't run yet, so this mod has no settings file yet. Start The Precinct once (the first start with BepInEx " +
+                "takes a few minutes while it prepares the game: wait for the main menu), close the game, and the settings appear here.`r`n`r`nSettings file: $files") }
+            default { return ("$files doesn't exist yet. The mod writes it the first time it loads. If the game has run since this mod was installed, " +
+                'the mod may have failed to load: check the loader log (Open... > Loader log), and Check requirements.') }
+        }
+    }
+    if ($loader -eq 'MelonLoader' -and (Get-PmpLoaderRunState $g 'MelonLoader') -eq 'NotRunYet') {
+        return 'MelonLoader is installed but hasn''t run yet, so no mod has settings yet. Start The Precinct once, close it, and the settings appear here.'
+    }
+    return ("No settings found for $($Entry.Name). Mods create their settings the first time the game runs with them, and some have none. " +
+        'If the game has run and nothing shows here, look under Mod settings... (all settings): the file may have a different name.')
 }
 
 function Get-ConfigChanges($C) {
@@ -1204,6 +1227,11 @@ function Show-ModConfigDialog([string]$Focus) {
     $C = New-ConfigEditor
     $C.Empty = ("Nothing in UserData\MelonPreferences.cfg, BepInEx\config or UserData yet. Mods create their settings " +
         'the first time the game runs with them installed: start The Precinct once, close it, then come back here.')
+    $notRun = @(foreach ($l in 'BepInEx', 'MelonLoader') { if ((Get-PmpLoaderRunState $script:Config.GamePath $l) -eq 'NotRunYet') { $l } })
+    if ($notRun.Count) {
+        $C.Empty = ("$($notRun -join ' and ') $(if ($notRun.Count -gt 1) { 'are' } else { 'is' }) installed but hasn't run yet, so there are no settings files yet. " +
+            'Start The Precinct once (the first start with a loader takes a few minutes while it prepares the game: wait for the main menu), close the game, then come back here.')
+    }
     $script:Cfg = $C
     $split = New-Ctl SplitContainer @{ Dock = 'Fill'; FixedPanel = 'Panel1'; SplitterWidth = 6 }
     $left = New-Table 1 @('auto', '*')
@@ -1287,6 +1315,7 @@ function Update-InstalledDetails {
     $script:UpdateButton.Enabled = [bool]($u -and $u.State -eq 'Update')
     if (-not $e) {
         $script:InstFiles.Text = ''; $script:ToggleButton.Text = 'Disable'
+        Set-InstReadmes $null
         $script:InstTitle.Text = 'Select a mod'; $script:InstLink.Text = ''; $script:InstDesc.Text = ''; $script:InstPicture.Image = $null
         $script:InstShownId = $null; Update-CompactLayout
         $script:InstCfg.Empty = 'Select a mod to see its settings.'; Set-ConfigPages $script:InstCfg @()
@@ -1305,6 +1334,15 @@ function Update-InstalledDetails {
         $lines += "$f$state"
     }
     if (@($e.Backups).Count) { $lines += ''; $lines += 'Backed up (restored on uninstall):'; foreach ($b in @($e.Backups)) { $lines += "  $($b.Path)" } }
+    $plugins = @(Get-PmpEntryPlugins $g $e)
+    if ($plugins.Count) {
+        $lines += ''; $lines += 'BepInEx plugins:'
+        foreach ($pl in $plugins) {
+            $cfg = "BepInEx\config\$($pl.Guid).cfg"
+            $lines += "  $($pl.Guid)   $($pl.Name) v$($pl.Version)"
+            $lines += "    settings: $cfg$(if (-not (Test-Path -LiteralPath (Join-Path $g $cfg))) { '   (not created yet: start the game once)' })"
+        }
+    }
     $script:InstFiles.Text = $lines -join "`r`n"
 }
 
@@ -1336,19 +1374,48 @@ function Show-InstalledMod($E, $U) {
         try { $script:InstPicture.Image = Get-PmpImage $m.Thumbnail } catch { }
     }
     Update-CompactLayout
-    $script:InstCfg.Empty = ("No settings found for $($E.Name). Mods create their settings the first time the game runs with them; " +
-        "if it has run and nothing shows here, look under Mod settings... (all settings) - the file may have a different name.")
+    $script:InstCfg.Empty = Get-NoSettingsText $E
     try { Set-ConfigPages $script:InstCfg (Get-ConfigPagesForMod $E) } catch { Set-ConfigPages $script:InstCfg @() }
+    Set-InstReadmes $E
 }
 
-# "Settings" or "Files" below the description.
+# The mod's readmes (MelonLoader and BepInEx mods alike): the author's notes on settings, keys and folders.
+function Set-InstReadmes($E) {
+    $list = @(); if ($E) { try { $list = @(Get-PmpEntryReadmes $script:Config.GamePath $E) } catch { } }
+    $script:InstReadmes = $list
+    $script:InstReadmePick.BeginUpdate(); $script:InstReadmePick.Items.Clear()
+    foreach ($r in $list) { [void]$script:InstReadmePick.Items.Add($r.Title) }
+    $script:InstReadmePick.EndUpdate()
+    $script:InstReadmeTop.Visible = ($list.Count -gt 1)
+    $script:InstViewReadme.Text = if ($list.Count -gt 1) { "Readme ($($list.Count))" } else { 'Readme' }
+    $script:InstViewReadme.Width = if ($list.Count -gt 1) { 110 } else { 90 }
+    if ($list.Count) { $script:InstReadmePick.SelectedIndex = 0; Show-InstReadme 0 }
+    elseif ($E) {
+        $script:InstReadme.Text = ("$($E.Name) came without a readme.`r`n`r`nFor mods installed from Nexus, the mod's page (link above) usually explains its settings. " +
+            'Readmes are kept from now on for every mod you install, including the ones that are not copied into the game folder.')
+    } else { $script:InstReadme.Text = '' }
+}
+
+function Show-InstReadme([int]$Index) {
+    if ($Index -lt 0 -or $Index -ge @($script:InstReadmes).Count) { return }
+    $r = $script:InstReadmes[$Index]
+    try {
+        $t = [IO.File]::ReadAllText($r.Path)
+        $t = ($t -replace "`r`n", "`n" -replace "`r", "`n") -replace "`n", "`r`n"
+        $script:InstReadme.Text = $t
+    } catch { $script:InstReadme.Text = "Couldn't read $($r.Title): $($_.Exception.Message)" }
+    $script:InstReadme.SelectionStart = 0; $script:InstReadme.ScrollToCaret()
+}
+
+# "Settings", "Files" or "Readme" below the description.
 function Set-InstView([string]$View) {
     $script:InstView = $View
     if ($View -eq 'Settings') { Update-ConfigPanelWidth $script:InstCfg }
     $script:InstCfg.Root.Visible = ($View -eq 'Settings')
     $script:InstFiles.Visible = ($View -eq 'Files')
-    foreach ($b in @($script:InstViewSettings, $script:InstViewFiles)) {
-        $on = ($b.Text -eq $View)
+    $script:InstReadmeHost.Visible = ($View -eq 'Readme')
+    foreach ($b in @($script:InstViewSettings, $script:InstViewFiles, $script:InstViewReadme)) {
+        $on = ($b.Text -like "$View*")
         $b.Font = New-Object Drawing.Font('Segoe UI', 9, $(if ($on) { [Drawing.FontStyle]::Bold } else { [Drawing.FontStyle]::Regular }))
         $b.ForeColor = if ($on) { $script:Pal.Text } else { $script:Pal.Dim }
         $b.BackColor = if ($on) { $script:Pal.Surface } else { $script:Pal.Back }
@@ -2070,14 +2137,23 @@ $ivt = New-Table 1 @('auto', '*')
 $ivt.Padding = New-Object Windows.Forms.Padding(0)
 $ivh = New-Flow
 $script:InstViewSettings = New-Button 'Settings' 90; $script:InstViewFiles = New-Button 'Files' 90
-$script:InstViewSettings.Tag = 'tab'; $script:InstViewFiles.Tag = 'tab'
-$ivh.Controls.AddRange(@($script:InstViewSettings, $script:InstViewFiles))
+$script:InstViewReadme = New-Button 'Readme' 90
+$script:InstViewSettings.Tag = 'tab'; $script:InstViewFiles.Tag = 'tab'; $script:InstViewReadme.Tag = 'tab'
+$ivh.Controls.AddRange(@($script:InstViewSettings, $script:InstViewFiles, $script:InstViewReadme))
 $ivHost = New-Ctl Panel @{ Dock = 'Fill' }
 $script:InstCfg = New-ConfigEditor -WithPicker
 $script:InstCfg.Root.Dock = 'Fill'
 $script:InstFiles = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Both'; WordWrap = $false
     Font = (New-Object Drawing.Font('Consolas', 9)); BackColor = [Drawing.SystemColors]::Window; Visible = $false }
-$ivHost.Controls.Add($script:InstCfg.Root); $ivHost.Controls.Add($script:InstFiles)
+$script:InstReadmeHost = New-Table 1 @('auto', '*')
+$script:InstReadmeHost.Padding = New-Object Windows.Forms.Padding(0); $script:InstReadmeHost.Visible = $false
+$script:InstReadmeTop = New-Flow
+$script:InstReadmePick = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 360 }
+$script:InstReadmeTop.Controls.Add($script:InstReadmePick)
+$script:InstReadme = New-Ctl TextBox @{ Dock = 'Fill'; Multiline = $true; ReadOnly = $true; ScrollBars = 'Vertical'; WordWrap = $true
+    Font = (New-Object Drawing.Font('Consolas', 9)); BackColor = [Drawing.SystemColors]::Window }
+$script:InstReadmeHost.Controls.Add($script:InstReadmeTop, 0, 0); $script:InstReadmeHost.Controls.Add($script:InstReadme, 0, 1)
+$ivHost.Controls.Add($script:InstCfg.Root); $ivHost.Controls.Add($script:InstFiles); $ivHost.Controls.Add($script:InstReadmeHost)
 $ivt.Controls.Add($ivh, 0, 0); $ivt.Controls.Add($ivHost, 0, 1)
 $script:InstSplit.Panel2.Controls.Add($ivt)
 $i = 0; foreach ($c in @($script:InstPicture, $script:InstTitle, $script:InstLink, $script:InstSplit)) { $irt.Controls.Add($c, 0, $i); $i++ }
@@ -2203,6 +2279,8 @@ $script:InstList.Add_SelectedIndexChanged({
 $script:InstLink.Add_LinkClicked({ if ($script:InstLink.Tag) { Start-Process $script:InstLink.Tag } })
 $script:InstViewSettings.Add_Click({ Set-InstView 'Settings' })
 $script:InstViewFiles.Add_Click({ Set-InstView 'Files' })
+$script:InstViewReadme.Add_Click({ Set-InstView 'Readme' })
+$script:InstReadmePick.Add_SelectedIndexChanged({ Show-InstReadme $script:InstReadmePick.SelectedIndex })
 $fromFileBtn.Add_Click({ Invoke-InstallFromFile })
 $script:ToggleButton.Add_Click({ Invoke-Toggle })
 $script:UninstallButton.Add_Click({ Invoke-Uninstall })
@@ -2274,6 +2352,11 @@ $script:Form.Add_Shown({
     Import-ModList
     if (-not $script:TestMode) { try { Invoke-AppUpdateCheck } catch { } }
     try { Invoke-AssetCheck } catch { }
+    # a loader that has never run has written no settings yet: say so once, instead of mods looking broken
+    $bxMods = @((Get-PmpManifest) | Where-Object { (Get-PmpEntryLoader $_) -eq 'BepInEx' }).Count
+    if ($bxMods -and (Get-PmpLoaderRunState $script:Config.GamePath 'BepInEx') -eq 'NotRunYet') {
+        Set-Status 'BepInEx hasn''t run yet: start the game once (the first start takes a few minutes) so your mods create their settings.'
+    }
     if ($script:InitialNxm) { Invoke-NxmLink $script:InitialNxm }
     $script:QueueTimer.Start()
     if ($script:TestMode) { Invoke-SelfTest }
@@ -2351,6 +2434,18 @@ function Invoke-SelfTestSteps {
         Save-Shot $script:Form "installed-settings-$theme"
         Set-InstView 'Files'
         Save-Shot $script:Form "installed-files-$theme"
+        Set-InstView 'Settings'
+        # a BepInEx mod before BepInEx ever ran: why there are no settings yet, and the file it will get
+        foreach ($item in $script:InstList.Items) { $item.Selected = ($item.Tag.Name -eq 'Camera Views') }
+        [Windows.Forms.Application]::DoEvents()
+        Write-TestLog "bepinex mod: $(Get-NoSettingsText (Get-SelectedInstalled))"
+        Save-Shot $script:Form "installed-bepinex-$theme"
+        Set-InstView 'Files'
+        Write-TestLog "bepinex files view: $(($script:InstFiles.Lines | Where-Object { $_ -match 'precinct\.' }) -join ' / ')"
+        Save-Shot $script:Form "installed-bepinex-files-$theme"
+        Set-InstView 'Readme'
+        Write-TestLog "bepinex readme view: $($script:InstViewReadme.Text) / $($script:InstReadme.Lines[0])"
+        Save-Shot $script:Form "installed-readme-$theme"
         Set-InstView 'Settings'
     }
     # a small screen (1280x720 at 125% is about this): the main window and dialogs must fit and wrap

@@ -12,6 +12,8 @@ $script:PmpGameId       = 7731
 $script:PmpAppName      = 'PrecinctModPicker'
 $script:PmpAppVersion   = '0.0.0-dev'
 if ($global:PmpExePath) { try { $script:PmpAppVersion = (Get-Item -LiteralPath $global:PmpExePath).VersionInfo.ProductVersion } catch { } }
+# the script download (no exe) carries its version in version.txt next to the scripts
+elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'version.txt')) { try { $v = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'version.txt'))).Trim(); if ($v -match '^\d+(\.\d+){0,3}$') { $script:PmpAppVersion = $v } } catch { } }
 $script:PmpUserAgent    = "PrecinctModPicker/$($script:PmpAppVersion) (Windows; PowerShell)"
 $script:PmpGameExe      = 'Precinct.exe'
 $script:PmpScriptDir    = $PSScriptRoot
@@ -25,7 +27,7 @@ $script:PmpDataOverride = [bool]$env:PMP_DATADIR
 $script:PmpIsPortable   = (-not $script:PmpDataOverride) -and (Test-Path -LiteralPath $script:PmpPortableDir -PathType Container)
 $script:PmpDataDir      = if ($env:PMP_DATADIR) { $env:PMP_DATADIR } elseif ($script:PmpIsPortable) { $script:PmpPortableDir } else { $script:PmpRoamingDir }
 $script:PmpEntropy      = [Text.Encoding]::UTF8.GetBytes('PrecinctModPicker.apikey.v1')
-$script:PmpDestinations = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'BepInEx plugins', 'Game data', 'Game folder', 'Skip')
+$script:PmpDestinations = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'BepInEx plugins', 'BepInEx config', 'Game data', 'Game folder', 'Skip')
 $script:PmpMergeDirs    = @('Mods', 'UserData', 'UserLibs', 'Plugins', 'MelonLoader', 'BepInEx', 'Precinct_Data')
 $script:PmpLoaderLinks  = @(
     @{ Loader = 'MelonLoader'; Text = 'MelonLoader releases (GitHub)';                    Url = 'https://github.com/LavaGang/MelonLoader/releases' }
@@ -1087,6 +1089,8 @@ function Get-PmpDefaultDestination($Item, [bool]$HasDllSibling, [string]$Loader 
     $modDest = if ($Loader -eq 'BepInEx') { 'BepInEx plugins' } else { 'Mods' }
     if ($Item.PSIsContainer) {
         if ($script:PmpMergeDirs -contains $Item.Name) { return 'Game folder' }
+        # a BepInEx mod's "config" folder holds settings files for BepInEx\config
+        if ($Loader -eq 'BepInEx' -and $Item.Name -ieq 'config') { return 'BepInEx config' }
         return $modDest
     }
     $ext = $Item.Extension.ToLowerInvariant()
@@ -1094,7 +1098,11 @@ function Get-PmpDefaultDestination($Item, [bool]$HasDllSibling, [string]$Loader 
     # a loose Unity asset file (sharedassets0.assets, resources.assets.resS, ...) replaces the game's own one
     if (Test-PmpSharedAsset ('Precinct_Data\' + $Item.Name)) { return 'Game data' }
     if (Test-PmpDocFile $Item.Name) { return 'Skip' }
-    if ($script:PmpConfigExts -contains $ext) { if ($Loader -eq 'BepInEx') { return $modDest } return 'UserData' }
+    if ($script:PmpConfigExts -contains $ext) {
+        # BepInEx reads plugin settings (.cfg) from BepInEx\config; other files (json, ...) are read next to the plugin
+        if ($Loader -eq 'BepInEx') { if ($ext -eq '.cfg') { return 'BepInEx config' } return $modDest }
+        return 'UserData'
+    }
     if ($ext -eq '.exe' -or $ext -eq '.bat' -or $ext -eq '.cmd') { return 'Skip' }
     if ($HasDllSibling) { return $modDest }
     return 'Skip'
@@ -1110,7 +1118,8 @@ function Get-PmpPreferredLoader([string]$GamePath, [string]$Hint) {
 }
 
 # Returns the top-level items of the extracted content, each with a suggested destination.
-function Get-PmpInstallPlan([string]$ContentRoot, [string]$Loader = 'MelonLoader') {
+# GamePath (optional): a settings file for BepInEx\config that is already there is skipped, so an update keeps your settings.
+function Get-PmpInstallPlan([string]$ContentRoot, [string]$Loader = 'MelonLoader', [string]$GamePath = '') {
     $items = @(Get-ChildItem -LiteralPath $ContentRoot -Force | Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name)
     $hasDll = [bool]($items | Where-Object { -not $_.PSIsContainer -and $_.Extension -ieq '.dll' })
     $plan = New-Object System.Collections.ArrayList
@@ -1122,6 +1131,10 @@ function Get-PmpInstallPlan([string]$ContentRoot, [string]$Loader = 'MelonLoader
         $dest = Get-PmpDefaultDestination $it $hasDll $Loader
         # a bare "plugins" folder from a BepInEx mod goes under BepInEx\
         if ($it.PSIsContainer -and $it.Name -ieq 'plugins' -and $Loader -eq 'BepInEx') { $dest = 'BepInEx plugins'; $detail += ' (contents)' }
+        if ($it.PSIsContainer -and $dest -eq 'BepInEx config') { $detail += ' (contents)' }
+        if (-not $it.PSIsContainer -and $dest -eq 'BepInEx config' -and $GamePath -and (Test-Path -LiteralPath (Join-Path $GamePath "BepInEx\config\$($it.Name)"))) {
+            $dest = 'Skip'; $detail += ' (you already have this settings file: kept)'
+        }
         [void]$plan.Add([pscustomobject]@{
             Name = $it.Name; Path = $it.FullName; IsDir = [bool]$it.PSIsContainer; Detail = $detail; Destination = $dest
         })
@@ -1136,6 +1149,7 @@ function Get-PmpDestinationBase([string]$GamePath, [string]$Destination) {
         'UserLibs'        { return (Join-Path $GamePath 'UserLibs') }
         'Plugins'         { return (Join-Path $GamePath 'Plugins') }
         'BepInEx plugins' { return (Join-Path $GamePath 'BepInEx\plugins') }
+        'BepInEx config'  { return (Join-Path $GamePath 'BepInEx\config') }
         'Game data'       { return (Join-Path $GamePath 'Precinct_Data') }
         'Game folder'     { return $GamePath }
         default           { return $null }
@@ -1149,7 +1163,7 @@ function Get-PmpPlanItemTargets([string]$GamePath, $Item) {
     if (-not $base) { return , $pairs }
     if ($Item.IsDir) {
         # a "plugins" folder sent to BepInEx plugins is merged (not nested as plugins\plugins)
-        $target = if ($Item.Destination -eq 'BepInEx plugins' -and $Item.Name -ieq 'plugins') { $base } else { Join-Path $base $Item.Name }
+        $target = if (($Item.Destination -eq 'BepInEx plugins' -and $Item.Name -ieq 'plugins') -or ($Item.Destination -eq 'BepInEx config' -and $Item.Name -ieq 'config')) { $base } else { Join-Path $base $Item.Name }
         $srcRoot = [IO.Path]::GetFullPath($Item.Path).TrimEnd('\') + '\'
         foreach ($f in (Get-ChildItem -LiteralPath $Item.Path -Recurse -Force -File)) {
             [void]$pairs.Add(@($f.FullName, (Join-Path $target $f.FullName.Substring($srcRoot.Length))))
@@ -1264,6 +1278,7 @@ function Install-PmpMod([string]$GamePath, $Plan, [hashtable]$Info) {
         Files = @($files); Backups = @($backups); Dirs = @($dirs); Prefer = @()
     }
     if ($assets.Count) { $entry | Add-Member -NotePropertyName Assets -NotePropertyValue @($assets) }
+    try { $rd = @(Save-PmpReadmes $id $Plan); if ($rd.Count) { $entry | Add-Member -NotePropertyName Readmes -NotePropertyValue $rd } } catch { }   # never fails an install
     [void]$man.Add($entry)
     Save-PmpManifest $man
     return $entry
@@ -1430,7 +1445,7 @@ function Uninstall-PmpMod([string]$GamePath, [string]$Id) {
         }
     }
 
-    foreach ($dir in @($backupRoot, (Join-Path $script:PmpDataDir "versions\$Id"))) {
+    foreach ($dir in @($backupRoot, (Join-Path $script:PmpDataDir "versions\$Id"), (Get-PmpReadmeDir $Id))) {
         if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
     }
     $man.RemoveAt($idx)
@@ -1851,7 +1866,9 @@ function Get-PmpModNameKeys($Entry, $Mods) {
 }
 
 # Does a settings page (a config file, plus the category for MelonPreferences) belong to the installed mod?
-function Test-PmpConfigForMod($File, [string]$Section, $Entry, [string[]]$Keys) {
+# Guids: the mod's BepInEx plugin IDs (BepInEx\config\<id>.cfg is that plugin's settings file).
+function Test-PmpConfigForMod($File, [string]$Section, $Entry, [string[]]$Keys, [string[]]$Guids = @()) {
+    if ($File.Kind -eq 'BepInEx' -and @($Guids | Where-Object { $_ -and $_ -ieq [IO.Path]::GetFileNameWithoutExtension($File.Path) }).Count) { return $true }
     $cands = @()
     switch ($File.Kind) {
         'Text' {
@@ -2108,6 +2125,132 @@ function Save-PmpConfigText([string]$Path, [string]$Text) {
     $bk = Backup-PmpConfigFile $Path
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
     return $bk
+}
+
+# ---------------------------------------------------------------- readmes (MelonLoader and BepInEx mods alike)
+#
+# Authors explain their settings and keys in the readme. A copy of each mod's readmes is kept with its install record
+# (data\readmes\<id>\), including the loose ones the install skips (every mod's "README.txt" in Mods\ would overwrite
+# the last one). For mods installed before that, readmes they put in the game folder are used.
+
+$script:PmpReadmePattern = '(?i)(read[ _-]?me|instructions|usage|manual|how[ _-]?to)'
+
+function Test-PmpReadmeFile([string]$Name) {
+    $ext = [IO.Path]::GetExtension($Name).ToLowerInvariant()
+    return [bool](($Name -match $script:PmpReadmePattern) -and ($ext -in @('.txt', '.md', '.markdown', '.nfo', '')))
+}
+
+function Get-PmpReadmeDir([string]$Id) { return (Join-Path $script:PmpDataDir "readmes\$Id") }
+
+# Copies the readmes of an install plan: from what is installed, and loose files at the top that are skipped.
+function Save-PmpReadmes([string]$Id, $Plan) {
+    $saved = New-Object System.Collections.ArrayList
+    $dir = Get-PmpReadmeDir $Id
+    foreach ($it in @($Plan)) {
+        if ($it.IsDir -and $it.Destination -eq 'Skip') { continue }   # e.g. the build for the other loader
+        $files = if ($it.IsDir) { @(Get-ChildItem -LiteralPath $it.Path -Recurse -File -Force | Where-Object { Test-PmpReadmeFile $_.Name }) }
+                 elseif (Test-PmpReadmeFile $it.Name) { @(Get-Item -LiteralPath $it.Path) } else { @() }
+        foreach ($f in $files) {
+            if ($saved.Count -ge 10 -or $f.Length -gt 1MB) { continue }
+            $name = $f.Name; $n = 2
+            while ($saved -contains $name) { $name = "$([IO.Path]::GetFileNameWithoutExtension($f.Name)) ($n)$($f.Extension)"; $n++ }
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dir $name) -Force
+            [void]$saved.Add($name)
+        }
+    }
+    return @($saved)
+}
+
+# Readmes of an installed mod: @{ Title; Path }. Copies kept at install first, then readmes it installed in the game.
+function Get-PmpEntryReadmes([string]$GamePath, $Entry) {
+    $out = New-Object System.Collections.ArrayList
+    $seen = @{}
+    $dir = Get-PmpReadmeDir $Entry.Id
+    if (Test-Path -LiteralPath $dir) {
+        foreach ($f in (Get-ChildItem -LiteralPath $dir -File | Sort-Object Name)) {
+            [void]$out.Add([pscustomobject]@{ Title = $f.Name; Path = $f.FullName }); $seen["$($f.Name.ToLowerInvariant())|$($f.Length)"] = $true
+        }
+    }
+    if ($GamePath) {
+        foreach ($rel in @($Entry.Files)) {
+            if (-not $rel -or -not (Test-PmpReadmeFile ([IO.Path]::GetFileName($rel)))) { continue }
+            $p = Join-Path $GamePath $rel
+            if (-not (Test-Path -LiteralPath $p)) { continue }
+            $fi = Get-Item -LiteralPath $p
+            $k = "$($fi.Name.ToLowerInvariant())|$($fi.Length)"
+            if ($seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
+            [void]$out.Add([pscustomobject]@{ Title = $rel; Path = $fi.FullName })
+        }
+    }
+    return @($out)
+}
+
+# ---------------------------------------------------------------- BepInEx plugins and their settings files
+#
+# BepInEx names a plugin's settings file after the plugin's ID: BepInEx\config\<id>.cfg, created the first time the
+# plugin loads. The ID is in the plugin DLL's [BepInPlugin("id", "name", "version")] attribute, so reading it tells
+# which settings file belongs to which mod even when the names have nothing in common (precinct.camera.views.cfg).
+
+$script:PmpPluginCache = @{}
+
+# Plugins declared in a DLL: @{ Guid; Name; Version } (none for helper libraries). Read without loading the DLL:
+# a custom attribute's arguments are stored as 01 00, then length-prefixed UTF-8 strings, then 00 00.
+function Get-PmpBepInPlugins([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
+    $fi = Get-Item -LiteralPath $Path
+    $key = "$($fi.FullName)|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+    if ($script:PmpPluginCache.ContainsKey($key)) { return $script:PmpPluginCache[$key] }
+    $out = New-Object System.Collections.ArrayList
+    $b = [IO.File]::ReadAllBytes($fi.FullName)
+    for ($i = 0; $i -lt $b.Length - 8; $i++) {
+        if ($b[$i] -ne 1 -or $b[$i + 1] -ne 0) { continue }
+        $p = $i + 2; $strs = @(); $ok = $true
+        for ($k = 0; $k -lt 3; $k++) {
+            if ($p -ge $b.Length) { $ok = $false; break }
+            $len = [int]$b[$p]
+            if ($len -lt 1 -or $len -gt 127 -or $p + 1 + $len -gt $b.Length) { $ok = $false; break }
+            $s = [Text.Encoding]::UTF8.GetString($b, $p + 1, $len)
+            if ($s -notmatch '^[\x20-\x7e]+$') { $ok = $false; break }
+            $strs += $s; $p += 1 + $len
+        }
+        if (-not $ok -or $p + 1 -ge $b.Length -or $b[$p] -ne 0 -or $b[$p + 1] -ne 0) { continue }
+        if ($strs[0] -match '\s' -or $strs[2] -notmatch '^\d+(\.\d+){1,3}') { continue }
+        if (@($out | Where-Object { $_.Guid -eq $strs[0] }).Count) { continue }
+        [void]$out.Add([pscustomobject]@{ Guid = $strs[0]; Name = $strs[1]; Version = $strs[2] })
+        $i = $p + 1
+    }
+    $res = @($out)
+    $script:PmpPluginCache[$key] = $res
+    return $res
+}
+
+# The BepInEx plugins an installed mod brought (from its DLLs under BepInEx\plugins, enabled or not).
+function Get-PmpEntryPlugins([string]$GamePath, $Entry) {
+    $out = New-Object System.Collections.ArrayList
+    if (-not $GamePath) { return @() }
+    foreach ($f in @($Entry.Files)) {
+        if (-not $f -or $f -notmatch '^(?i)BepInEx\\(plugins|patchers)\\.+\.dll$') { continue }
+        $disk = Get-PmpDiskPath $GamePath $f
+        foreach ($pl in (Get-PmpBepInPlugins $disk)) { if (-not @($out | Where-Object { $_.Guid -eq $pl.Guid }).Count) { [void]$out.Add($pl) } }
+    }
+    return @($out)
+}
+
+# Has the loader ever run in this game folder? 'NotInstalled', 'NotRunYet' or 'Ran'. Loaders and mods only write
+# their settings files when the game runs, so before the first start there is nothing to edit.
+function Get-PmpLoaderRunState([string]$GamePath, [string]$Loader) {
+    if (-not $GamePath -or -not (Test-Path -LiteralPath $GamePath)) { return 'NotInstalled' }
+    $j = { param($r) Test-Path -LiteralPath (Join-Path $GamePath $r) }
+    if ($Loader -eq 'BepInEx') {
+        if (-not ((& $j 'BepInEx\core') -and (& $j 'winhttp.dll'))) { return 'NotInstalled' }
+        if ((& $j 'BepInEx\LogOutput.log') -or (& $j 'BepInEx\config\BepInEx.cfg') -or (& $j 'BepInEx\interop')) { return 'Ran' }
+        return 'NotRunYet'
+    }
+    if (-not ((& $j 'MelonLoader') -and (& $j 'version.dll'))) { return 'NotInstalled' }
+    if ((& $j 'MelonLoader\Latest.log') -or (& $j 'UserData\MelonPreferences.cfg') -or (& $j 'MelonLoader\Il2CppAssemblies')) { return 'Ran' }
+    return 'NotRunYet'
 }
 
 # ---------------------------------------------------------------- program updates (GitHub releases)

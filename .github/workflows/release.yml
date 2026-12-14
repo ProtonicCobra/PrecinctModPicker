@@ -1,5 +1,5 @@
-# Builds PrecinctModPicker.exe on GitHub's Windows runners.
-#  - Push a tag like v1.2.0  -> builds, tests, and publishes a GitHub Release with the exe attached.
+# Builds PrecinctModPicker.exe and PrecinctModPicker-<version>.zip (the exe with its licence) on GitHub's Windows runners.
+#  - Push a tag like v1.2.0  -> builds, tests, and publishes a GitHub Release with both attached.
 #  - Run it by hand (Actions tab > Release > Run workflow) -> builds and tests; the exe is a downloadable artifact.
 name: Release
 
@@ -34,11 +34,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PrecinctModPicker
-          path: dist/PrecinctModPicker.exe
+          path: |
+            dist/PrecinctModPicker.exe
+            dist/PrecinctModPicker-*.zip
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/PrecinctModPicker.exe
+          files: |
+            dist/PrecinctModPicker.exe
+            dist/PrecinctModPicker-*.zip
           generate_release_notes: true

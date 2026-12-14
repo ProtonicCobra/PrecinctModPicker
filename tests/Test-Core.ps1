@@ -24,7 +24,8 @@ Check "mod 12 has name/thumb" ($m.Name -and $m.Thumbnail)
 "   adult mods: $(@($r.Mods | Where-Object Adult).Count)"
 $lc = $r.Mods | Group-Object Loaders | ForEach-Object { "$(if ($_.Name) { $_.Name } else { 'none' })=$($_.Count)" }
 "   loaders: $($lc -join ', ')"
-Check "loader detection from requirements (103 both, 100 BepInEx)" ((($r.Mods | Where-Object ModId -eq 103).Loaders -eq 'Both') -and (($r.Mods | Where-Object ModId -eq 100).Loaders -eq 'BepInEx'))
+# live data: authors change what their mods support (100 went from BepInEx to both on 2026-12-14), so only 103 is pinned
+Check "loader detection from requirements (103 both, some BepInEx-only)" ((($r.Mods | Where-Object ModId -eq 103).Loaders -eq 'Both') -and @($r.Mods | Where-Object Loaders -eq 'BepInEx').Count -gt 0)
 Check "loader rules" ((Get-PmpModLoaders 'BepInEx 6 https://builds.bepinex.dev' 'works with melonloader too') -eq 'BepInEx' -and (Get-PmpModLoaders '' 'Needs MelonLoader 0.7') -eq 'MelonLoader' -and (Get-PmpModLoaders 'Free Roam' 'a texture pack') -eq '')
 Check "loader filter" ((Test-PmpLoaderFilter 'Both' 'MelonLoader') -and (Test-PmpLoaderFilter 'Both' 'BepInEx') -and -not (Test-PmpLoaderFilter 'BepInEx' 'MelonLoader') -and (Test-PmpLoaderFilter '' 'None') -and -not (Test-PmpLoaderFilter 'Both' 'None') -and (Test-PmpLoaderFilter '' 'All'))
 Check "installed mod loader" ((Get-PmpEntryLoader ([pscustomobject]@{ Files = @('Mods\a.dll', 'BepInEx\plugins\b.dll') })) -eq 'Both' -and (Get-PmpEntryLoader ([pscustomobject]@{ Files = @('BepInEx\plugins\b.dll') })) -eq 'BepInEx' -and (Get-PmpEntryLoader ([pscustomobject]@{ Files = @('Precinct_Data\x.bundle') })) -eq '')
@@ -389,6 +390,46 @@ Check "BepInEx cfg matched to its mod by plugin folder" (Test-PmpConfigForMod $b
 Check "MelonPreferences category matched to its mod, other categories not" ((Test-PmpConfigForMod $mfile 'CoolMod' $eCool $kC) -and -not (Test-PmpConfigForMod $mfile 'Other' $eCool $kC))
 Check "an unrelated mod gets no settings" (-not (Test-PmpConfigForMod $bfile $null $eOther $kO) -and -not (Test-PmpConfigForMod $mfile 'CoolMod' $eOther $kO))
 Check "short names only match exactly" (-not (Test-PmpNameKeyMatch 'mod' 'coolmod') -and (Test-PmpNameKeyMatch 'coolmod' 'coolmodpatch'))
+
+# --- BepInEx plugin IDs (1.3.1): the settings file is BepInEx\config\<plugin id>.cfg, whatever the mod is called
+$plugDir = Join-Path $root 'plugbuild'; New-Item -ItemType Directory -Force $plugDir | Out-Null
+$plugDll = Join-Path $plugDir 'CameraViews.dll'
+Add-Type -OutputAssembly $plugDll -OutputType Library -TypeDefinition @'
+using System;
+[AttributeUsage(AttributeTargets.Class)] public class BepInPlugin : Attribute { public BepInPlugin(string guid, string name, string version) { } }
+[BepInPlugin("precinct.camera.views", "Ultimate Camera", "1.5.8")] public class CameraPlugin { }
+'@
+$helperDll = Join-Path $plugDir 'Helper.dll'
+Add-Type -OutputAssembly $helperDll -OutputType Library -TypeDefinition 'public class HelperOnly { public string S = "1.0.0"; }'
+$pl = @(Get-PmpBepInPlugins $plugDll)
+Check "plugin id, name and version read from the DLL" ($pl.Count -eq 1 -and $pl[0].Guid -eq 'precinct.camera.views' -and $pl[0].Name -eq 'Ultimate Camera' -and $pl[0].Version -eq '1.5.8')
+Check "a helper library declares no plugin" (@(Get-PmpBepInPlugins $helperDll).Count -eq 0)
+$g4 = Join-Path $root 'Game4'; New-Item -ItemType Directory -Force "$g4\BepInEx\core" | Out-Null; Set-Content "$g4\Precinct.exe" 'x'
+Check "loader not installed" ((Get-PmpLoaderRunState $g4 'BepInEx') -eq 'NotInstalled')
+Set-Content "$g4\winhttp.dll" 'x'
+Check "BepInEx installed but never run (no settings can exist yet)" ((Get-PmpLoaderRunState $g4 'BepInEx') -eq 'NotRunYet')
+$savedMan = Get-PmpManifest; Save-PmpManifest @()
+$stP = New-PmpStagingDir; New-Item -ItemType Directory -Force "$stP\FirstThirdPersonCamera" | Out-Null
+Copy-Item $plugDll "$stP\FirstThirdPersonCamera\FirstThirdPersonCamera.dll"; Copy-Item $helperDll "$stP\FirstThirdPersonCamera\NVorbis.dll"
+Set-Content "$stP\com.shipped.default.cfg" '[General]'
+New-Item -ItemType Directory -Force "$stP\config" | Out-Null; Set-Content "$stP\config\extra.cfg" '[A]'
+$planP = Get-PmpInstallPlan $stP 'BepInEx' $g4
+$dest = @{}; foreach ($it in $planP) { $dest[$it.Name] = $it.Destination }
+Check "BepInEx download: .cfg and a config folder go to BepInEx\config" ($dest['com.shipped.default.cfg'] -eq 'BepInEx config' -and $dest['config'] -eq 'BepInEx config' -and $dest['FirstThirdPersonCamera'] -eq 'BepInEx plugins')
+$cam = Install-PmpMod $g4 $planP @{ Name = 'Ultimate First and Third Person Camera'; Version = '1.5.8'; ModId = 0; FileId = 0; FileName = 'cam.zip' }
+Check "config folder merged into BepInEx\config (not config\config)" ((Test-Path "$g4\BepInEx\config\extra.cfg") -and (Test-Path "$g4\BepInEx\config\com.shipped.default.cfg"))
+$planP2 = Get-PmpInstallPlan $stP 'BepInEx' $g4
+Check "an update keeps a settings file you already have" (($planP2 | Where-Object Name -eq 'com.shipped.default.cfg').Destination -eq 'Skip')
+$ep = @(Get-PmpEntryPlugins $g4 $cam)
+Check "installed mod's plugins found (helper DLLs ignored)" ($ep.Count -eq 1 -and $ep[0].Guid -eq 'precinct.camera.views')
+Set-Content "$g4\BepInEx\LogOutput.log" 'x'
+[IO.File]::WriteAllText("$g4\BepInEx\config\precinct.camera.views.cfg", "[Views]`n`n## Start view`n# Setting type: String`n# Default value: TopDown`nStartView = TopDown`n")
+Check "BepInEx has run" ((Get-PmpLoaderRunState $g4 'BepInEx') -eq 'Ran')
+$camCfg = (Get-PmpConfigFiles $g4).ToArray() | Where-Object { $_.Path -like '*precinct.camera.views.cfg' }
+$camKeys = Get-PmpModNameKeys $cam @()
+Check "settings file matched by plugin id, not by name" (-not (Test-PmpConfigForMod $camCfg $null $cam $camKeys) -and (Test-PmpConfigForMod $camCfg $null $cam $camKeys @($ep[0].Guid)))
+[void](Uninstall-PmpMod $g4 $cam.Id)
+Save-PmpManifest $savedMan
 
 # --- shared asset files (draft): one store for originals and mod copies, game updates noticed
 $savedMan = Get-PmpManifest; Save-PmpManifest @()

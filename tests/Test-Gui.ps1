@@ -42,6 +42,16 @@ Set-Content "$game\BepInEx\plugins\FolderMod\FolderMod.dll" 'x'; Set-Content "$g
 $st4 = New-PmpStagingDir; Set-Content "$st4\GoneMod.dll" 'x'
 $gone = Install-PmpMod $game (Get-PmpInstallPlan $st4) @{ Name = 'Gone Mod'; Version = '1.0'; ModId = 0; FileId = 0; FileName = 'GoneMod.dll' }
 Remove-Item "$game\Mods\GoneMod.dll"
+# BepInEx installed but never run, and a BepInEx mod whose settings file does not exist yet
+New-Item -ItemType Directory -Force "$game\BepInEx\core" | Out-Null; Set-Content "$game\winhttp.dll" 'x'
+$st5 = New-PmpStagingDir; New-Item -ItemType Directory -Force "$st5\CameraViews" | Out-Null
+Set-Content "$st5\README.txt" "CAMERA VIEWS`r`n`r`nF5 cycles the views.`r`nStartView = TopDown | ThirdPerson | FirstPerson (in BepInEx\config\precinct.camera.views.cfg)" 
+Add-Type -OutputAssembly "$st5\CameraViews\CameraViews.dll" -OutputType Library -TypeDefinition @'
+using System;
+[AttributeUsage(AttributeTargets.Class)] public class BepInPlugin : Attribute { public BepInPlugin(string guid, string name, string version) { } }
+[BepInPlugin("precinct.camera.views", "Camera Views", "1.5.8")] public class CameraPlugin { }
+'@
+[void](Install-PmpMod $game (Get-PmpInstallPlan $st5 'BepInEx') @{ Name = 'Camera Views'; Version = '1.5.8'; ModId = 0; FileId = 0; FileName = 'cam.zip' })
 # settings files for the config editor
 Set-Content "$game\UserData\MelonPreferences.cfg" -Encoding ASCII -Value @'
 [CoolMod]

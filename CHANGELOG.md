@@ -2,6 +2,14 @@
 
 All notable changes to **The Precinct Mod Picker** are documented in this file.
 
+## [1.3.1] - Unreleased
+
+- **Readme view**: The Installed tab now has *Settings | Files | Readme*. Mod authors explain their settings, keys and folders in the readme, so you can read what a setting does right next to it. Works for MelonLoader and BepInEx mods alike. The app keeps its own copy of each mod's readmes when you install it, including loose `README.txt` files that aren't copied into the game (every mod has one, and they would overwrite each other). For mods installed earlier, the readmes they put in the game folder are shown. A mod with several readmes gets a picker.
+- **BepInEx mod settings are easier to find**: BepInEx names a plugin's settings file after the plugin's ID (`BepInEx\config\<id>.cfg`), which often has nothing in common with the mod's name. The app now reads the ID from the mod's DLL, so the Installed tab always shows the right settings for a BepInEx mod, and *Files* lists each plugin with its settings file.
+- **"Why are there no settings?"**: When BepInEx (or MelonLoader) is installed but the game hasn't been started since, the app says so and names the file each mod will get, instead of showing an empty panel. Loaders and mods only write their settings the first time the game runs, and BepInEx's first start takes a few minutes.
+- **BepInEx downloads**: `.cfg` files and `config` folders now go to `BepInEx\config` (they used to land in `BepInEx\plugins`), and an update never overwrites a settings file you already have.
+- **Licensed under the GNU GPL v3.0 or later**. Each release now has `PrecinctModPicker-<version>.zip`: the exe with the licence and a short readme.
+
 ## [1.3.0] - 2026-12-09
 
 - **Installed tab mod details & inline settings**: Selecting a mod on the Installed tab now shows its picture, name, Nexus page link, and description just like the Browse tab. Below that are **that mod's own settings**, ready to edit and save (with a drop-down when it has multiple settings files). *Files* switches to the list of files it installed. Settings are matched to the mod by its name, its DLLs and plugin folder, and the "created by plugin" line BepInEx writes. *Mod settings...* still shows every settings file.

@@ -16,7 +16,7 @@ A small Windows mod browser and installer for **The Precinct** (MelonLoader and 
 
 ## Getting started
 
-1. Download **`PrecinctModPicker.exe`** from the [latest release](../../releases/latest) and put it anywhere. That one file is the whole app. You don't need the source code to use it.
+1. Download **`PrecinctModPicker-<version>.zip`** from the [latest release](../../releases/latest), extract it anywhere you can write to, and keep the folder wherever you like. The zip holds the exe, its licence and a short readme. `PrecinctModPicker.exe` is the whole app. You don't need the source code to use it.
 2. Run it. It finds the game in your Steam libraries, or asks you to browse for `Precinct.exe`.
 3. Open **Settings** (top right), click **Set API key...** and paste your key. It's checked with Nexus and stored encrypted with Windows DPAPI, so only your Windows account can read it.
 4. Pick a mod and a file, then click **Install selected file**. The first time, the app asks before registering itself as the `nxm://` link handler for your Windows account.
@@ -29,13 +29,15 @@ Free accounts can only download through a mod-manager link, so the app registers
 
 - **Browse** every The Precinct mod on Nexus (GraphQL API v2, with a REST v1 fallback): search, a MelonLoader / BepInEx / both filter, thumbnails, full descriptions, and each mod's files with Main/Optional first. Adult content is hidden by default.
 - **Download with a free account**: *Install* opens the file's Nexus page, you click *Slow download* (Mod Manager Download), and the `nxm://` link comes back to the app. Premium accounts download directly.
-- **Install preview**: archives are extracted (zip built in; 7z/rar through 7-Zip if installed) and each top-level item gets a destination you can change (`Mods`, `UserData`, `UserLibs`, `Plugins`, `BepInEx\plugins`, `Precinct_Data`, game folder, or Skip):
+- **Install preview**: archives are extracted (zip built in; 7z/rar through 7-Zip if installed) and each top-level item gets a destination you can change (`Mods`, `UserData`, `UserLibs`, `Plugins`, `BepInEx\plugins`, `BepInEx\config`, `Precinct_Data`, game folder, or Skip):
   - `.dll` files default to `Mods`, or `BepInEx\plugins` for BepInEx builds;
   - folders named `Mods` / `UserData` / `UserLibs` / `Plugins` / `BepInEx` / `Precinct_Data` merge into the game folder;
   - loose Unity asset files (`.assets`, `.resS`, ...) go to `Precinct_Data`;
-  - readmes are skipped, and a column warns which installed mods an item would overwrite.
+  - BepInEx settings files (`.cfg`, `config` folders) go to `BepInEx\config`, and an update never overwrites the ones you have;
+  - loose readmes aren't copied into the game (the app keeps them for the *Readme* view), and a column warns which installed mods an item would overwrite.
 - **Installed tab**: every installed file is tracked per mod and anything overwritten is backed up.
-  - View the selected mod's picture, description, and **its own settings** side-by-side (or switch to *Files* to see installed paths).
+  - View the selected mod's picture, description, and **its own settings** side-by-side, or switch to *Files* (installed paths, and each BepInEx plugin's settings file) or *Readme* (the author's notes on settings and keys).
+  - BepInEx settings are found by the plugin ID inside the mod's DLL, and the app tells you when the game simply hasn't run yet to create them.
   - *Uninstall* restores backups; *Enable/Disable* renames `.dll` to `.dll.disabled` and back.
   - *Install from file...* handles manual downloads, and *Refresh install folder* detects mods copied in by hand.
   - *Update* installs newer releases; *Check conflicts* and *Check requirements* verify loader compatibility, missing dependencies, and file overlaps.
@@ -60,6 +62,7 @@ Data lives in `%APPDATA%\PrecinctModPicker\`, or `PrecinctModPicker-data\` next 
 | `cache\`         | Saved Nexus answers (mod list, files, requirements)            |
 | `config-backups\`| Mod settings files as they were before each save in the editor |
 | `asset-store\`   | Shared asset files: game originals and mod copies, each kept once (`index.json` lists the originals) |
+| `readmes\`      | Each installed mod's readmes, for the *Readme* view            |
 | `ratelimit.json` | Nexus API request counts                                       |
 
 Turning portable mode on or off **moves** the data folder (nothing is copied or left behind) and restarts the app. If the portable folder is already there, it is used as it is and nothing is moved again. A file that is in use stays where it is and moves the next time. The DPAPI-encrypted key only opens for the same Windows account, so on another PC you'll be asked for it again.
@@ -75,6 +78,12 @@ Turning portable mode on or off **moves** the data folder (nothing is copied or 
 
 - The exe is unsigned, so Windows SmartScreen may warn on first run. Some antivirus tools flag apps that host PowerShell. The full source is here, and you can build it yourself.
 - This project is not affiliated with Nexus Mods, MelonLoader, BepInEx, or the developers or publishers of The Precinct.
+
+## License
+
+Copyright (C) 2026 ProtonicCobra
+
+The Precinct Mod Picker is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License v3.0](LICENSE), or (at your option) any later version. It comes with no warranty. If you share a modified version, it must be under the same licence, with its source code.
 
 ## Credits
 
